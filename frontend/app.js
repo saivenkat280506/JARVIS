@@ -373,6 +373,10 @@ document.addEventListener("DOMContentLoaded", () => {
         </div>
         <div class="agent-content">
           <div class="turn-status"></div>
+          <div class="control-card" hidden>
+            <header><svg class="control-arrow" viewBox="0 0 30 30" aria-hidden="true"><path d="M3.4 5.6C2.8 3.9 4.4 2.3 6.1 2.9L26.2 9.9c1.9.7 2 3.3.2 4.2l-8 3.7-3.9 8.2c-.9 1.8-3.5 1.7-4.1-.2Z"/></svg><b></b><em></em></header>
+            <ol></ol>
+          </div>
           <p><span class="stream-text"></span></p>
           <div class="source-row"></div>
           <div class="tool-row"></div>
@@ -391,7 +395,9 @@ document.addEventListener("DOMContentLoaded", () => {
     if (!el) return;
     const status = el.querySelector(".turn-status");
     status.textContent = msg.status || "";
-    status.hidden = !msg.status;
+    // While the screen is being used, the task card says what is happening.
+    status.hidden = !msg.status || msg.control?.state === "working";
+    paintControl(el.querySelector(".control-card"), msg.control);
     const text = el.querySelector(".stream-text");
     text.textContent = msg.text || msg.content || "";
     text.classList.toggle("live", Boolean(msg.streaming && (msg.text || "")));
@@ -409,6 +415,43 @@ document.addEventListener("DOMContentLoaded", () => {
     }
     el.querySelector(".tool-row").innerHTML = (msg.tools || []).map((t) =>
       `<span class="tool-chip${t.ok === false ? " fail" : ""}">${escapeHtml(String(t.tool || "tool").replace(/_/g, " "))}</span>`).join("");
+  }
+
+  const CONTROL_STATES = { working: "Working", done: "Done", waiting: "Needs your OK", stopped: "Stopped" };
+
+  /** The steps of a stretch of computer use, added one at a time so each can animate in. */
+  function paintControl(card, task) {
+    card.hidden = !task;
+    if (!task) return;
+    card.dataset.state = task.state;
+    card.querySelector("b").textContent = task.app ? `Using ${task.app}` : "Using your Mac";
+    card.querySelector("em").textContent = CONTROL_STATES[task.state] || "";
+    const list = card.querySelector("ol");
+    list.querySelector(".pending")?.remove();
+    task.steps.slice(list.children.length).forEach((step) => {
+      const item = document.createElement("li");
+      item.className = step.ok ? "ok" : "fail";
+      item.textContent = step.text;
+      list.appendChild(item);
+    });
+    if (task.state === "working") {
+      const item = document.createElement("li");
+      item.className = "pending";
+      item.textContent = task.steps.length ? "Next step" : "Reading the screen";
+      list.appendChild(item);
+    }
+  }
+
+  function trackControl(reply, event) {
+    const task = reply.control || (reply.control = { app: "", steps: [], state: "working" });
+    if (event.state === "step") task.steps.push({ text: event.text, ok: event.ok !== false });
+    else task.state = event.state === "start" ? "working" : event.state;
+    if (event.app) task.app = event.app;
+    emit("jarvis:control", { state: task.state, app: task.app });
+  }
+
+  function stopControl(reply) {
+    if (reply.control?.state === "working") trackControl(reply, { state: "stopped" });
   }
 
   function openSource(url) {
@@ -592,6 +635,7 @@ document.addEventListener("DOMContentLoaded", () => {
         controller.abort();
         reply.status = "Interrupted";
         reply.streaming = false;
+        stopControl(reply);
         paintAgent(reply);
       },
     };
@@ -624,6 +668,8 @@ document.addEventListener("DOMContentLoaded", () => {
       } else if (event.type === "tool") {
         reply.tools.push(event);
         emit("jarvis:tools", [event]);
+      } else if (event.type === "control") {
+        trackControl(reply, event);
       } else if (event.type === "sources") {
         reply.sources = reply.sources.concat(event.items);
       } else if (event.type === "approval") {
@@ -670,6 +716,7 @@ document.addEventListener("DOMContentLoaded", () => {
         reply.streaming = false;
         reply.finishedAt = Date.now();
         reply.status = "";
+        stopControl(reply);
         paintAgent(reply);
         emit("jarvis:event", { type: "end", reply });
       }

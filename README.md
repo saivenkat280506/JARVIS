@@ -113,8 +113,13 @@ must be allowed for JARVIS in macOS Privacy & Security settings.
 - **Using apps on screen:** "Click the equals button", "Double click Downloads",
   "Press command N", "Type hello", "Scroll down", "New tab", "What can I click?", or a
   goal such as "In Calculator, calculate 12 times 4" or "Create a new document in
-  TextEdit". A cyan ring labelled JARVIS glides to each button and clicks it. Move
-  the mouse yourself to stop it. It reads each app's own button names (and falls back
+  TextEdit". While it works, the screen edges light up, a JARVIS cursor glides to
+  each button, brackets lock onto it before the click, and a bar at the bottom says
+  what is happening (green when done, amber when it needs your OK, red when it
+  stopped). Your own pointer is borrowed only for the instant of a click, then put
+  back; moving the mouse while JARVIS's cursor is travelling stops the task. Choose
+  among eight cursor colours, turn the edge light off, or preview the effects with
+  the cursor button in the window's header. It reads each app's own button names (and falls back
   to reading the window's text), then asks the model to pick the next item from that
   list, one step at a time, up to ten. Needs **Accessibility** permission: System
   Settings, Privacy and Security, Accessibility, switch on JARVIS (he opens it for

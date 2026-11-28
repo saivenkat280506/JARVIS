@@ -14,6 +14,7 @@
   <link rel="stylesheet" href="styles.css">
   <link rel="stylesheet" href="jarvis.css">
   <link rel="stylesheet" href="polish.css">
+  <link rel="stylesheet" href="hud.css">
 </head>
 <body>
   <main class="desktop">
@@ -172,6 +173,16 @@
               </button>
               <button id="wake-btn" class="wake-btn" type="button" aria-pressed="false"
                 title="Choose whether commands must start with 'Jarvis'">OPEN MIC</button>
+              <button id="control-btn" class="wake-btn control-btn" type="button" aria-haspopup="dialog"
+                aria-expanded="false" aria-controls="control-menu" title="Cursor and screen effects"
+                aria-label="Cursor and screen effects"><span class="control-glyph" aria-hidden="true"></span></button>
+              <div id="control-menu" class="control-menu" role="dialog" aria-label="Cursor and screen effects" hidden>
+                <h2>JARVIS cursor</h2>
+                <div id="cursor-swatches" class="cursor-swatches" role="radiogroup" aria-label="Cursor colour"></div>
+                <label class="control-toggle"><input id="edge-toggle" type="checkbox" checked><span>Light the screen edges</span></label>
+                <button id="control-preview" type="button">Preview on screen</button>
+                <p id="control-note" role="status">Shown while JARVIS clicks and types for you.</p>
+              </div>
             </div>
 
             <button id="stage-open" class="wake-btn stage-open" type="button" title="Full voice mode">VOICE SCREEN ⤢</button>
@@ -283,6 +294,7 @@
   </section>
 
   <div class="voice-frame" aria-hidden="true"></div>
+  <div class="control-frame" aria-hidden="true"></div>
 
   <script src="vad.js"></script>
   <script src="speech.js"></script>
@@ -290,5 +302,6 @@
   <script src="jarvis.js"></script>
   <script src="stage.js"></script>
   <script src="voice.js"></script>
+  <script src="hud.js"></script>
 </body>
 </html>

@@ -1,12 +1,16 @@
-// JARVIS's hands: reads what an app shows and moves the pointer, clicks, types
-// and scrolls. One command per run, JSON in and JSON out:
+// JARVIS's hands: reads what an app shows and clicks, types and scrolls in it.
+// One command per run, JSON in and JSON out:
 //
 //     jarvis-hands <command> '<json>'
+//
+// `jarvis-hands overlay` is different: it stays running and draws what JARVIS is
+// doing (see overlay.swift).
 //
 // Policy (which apps and which buttons are allowed) lives in tools/hands.py.
 // This file enforces what must hold at the moment of acting: the click lands in
 // the intended app, nothing is typed into a password field, and moving the
-// mouse yourself stops it.
+// mouse yourself stops it. The user's pointer is only borrowed for the instant
+// of a click or scroll, then put back.
 import AppKit
 import ApplicationServices
 import Vision
@@ -138,6 +142,7 @@ func elements(pid: pid_t) -> [[String: Any]] {
                     if !name.isEmpty || field {
                         found.append([
                             "role": role, "label": name, "x": Double(box.midX), "y": Double(box.midY),
+                            "w": Double(box.width), "h": Double(box.height),
                             "secure": isSecure(element),
                             "search": text(element, kAXSubroleAttribute) == "AXSearchField",
                             "enabled": (attribute(element, kAXEnabledAttribute) as? Bool) ?? true,
@@ -187,95 +192,33 @@ func windows() -> [[String: Any]] {
     }
 }
 
-// MARK: - The visible pointer
+// MARK: - Borrowing the pointer
 
-final class Halo: NSView {
-    var ripple: CGFloat = 0
-    override func draw(_ dirtyRect: NSRect) {
-        let centre = CGPoint(x: bounds.midX, y: bounds.midY)
-        let cyan = NSColor(calibratedRed: 0.35, green: 0.9, blue: 1.0, alpha: 1)
-        let shadow = NSShadow()
-        shadow.shadowColor = cyan
-        shadow.shadowBlurRadius = 12
-        shadow.set()
-        func ring(_ radius: CGFloat, _ alpha: CGFloat, _ width: CGFloat) {
-            cyan.withAlphaComponent(alpha).setStroke()
-            let path = NSBezierPath(ovalIn: NSRect(x: centre.x - radius, y: centre.y - radius,
-                                                   width: radius * 2, height: radius * 2))
-            path.lineWidth = width
-            path.stroke()
+func pointerLocation() -> CGPoint? { CGEvent(source: nil)?.location }
+
+/// Wait while the overlay's cursor travels. False if the user moves the mouse.
+func waitStill(_ seconds: Double) -> Bool {
+    let start = pointerLocation()
+    let deadline = Date().addingTimeInterval(min(max(seconds, 0), 2))
+    repeat {
+        if let from = start, let now = pointerLocation(), hypot(now.x - from.x, now.y - from.y) > 40 {
+            return false
         }
-        ring(20, 0.95, 2.5)
-        if ripple > 0 { ring(20 + 34 * ripple, 1 - ripple, 3) }
-        let tag = NSRect(x: centre.x + 16, y: centre.y - 36, width: 58, height: 18)
-        cyan.withAlphaComponent(0.95).setFill()
-        NSBezierPath(roundedRect: tag, xRadius: 9, yRadius: 9).fill()
-        ("JARVIS" as NSString).draw(at: CGPoint(x: tag.minX + 8, y: tag.minY + 3), withAttributes: [
-            .font: NSFont.systemFont(ofSize: 10, weight: .bold), .foregroundColor: NSColor.black])
-    }
+        Thread.sleep(forTimeInterval: 0.012)
+    } while Date() < deadline
+    return true
 }
 
-final class Pointer {
-    private let size: CGFloat = 160
-    private let window: NSWindow
-    private let halo: Halo
+func movePointer(to point: CGPoint) {
+    CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: point,
+            mouseButton: .left)?.post(tap: .cghidEventTap)
+}
 
-    init() {
-        let app = NSApplication.shared
-        app.setActivationPolicy(.accessory)
-        halo = Halo(frame: NSRect(x: 0, y: 0, width: size, height: size))
-        window = NSWindow(contentRect: halo.frame, styleMask: .borderless, backing: .buffered, defer: false)
-        window.isOpaque = false
-        window.backgroundColor = .clear
-        window.hasShadow = false
-        window.level = .screenSaver
-        window.ignoresMouseEvents = true
-        window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
-        window.contentView = halo
-    }
-
-    func show(at point: CGPoint) {
-        let height = NSScreen.screens.first?.frame.height ?? 0
-        window.setFrameOrigin(CGPoint(x: point.x - size / 2, y: height - point.y - size / 2))
-        window.orderFrontRegardless()
-        halo.needsDisplay = true
-    }
-
-    func pause(_ seconds: Double) {
-        RunLoop.current.run(until: Date(timeIntervalSinceNow: seconds))
-    }
-
-    func ripple(at point: CGPoint) {
-        for step in 1...14 {
-            halo.ripple = CGFloat(step) / 14
-            show(at: point)
-            pause(0.022)
-        }
-    }
-
-    /// Glide there. Returns false if the user took the mouse.
-    func glide(to target: CGPoint) -> Bool {
-        let start = CGEvent(source: nil)?.location ?? target
-        let distance = hypot(target.x - start.x, target.y - start.y)
-        let duration = min(0.75, 0.28 + Double(distance) / 2600)
-        let steps = Int(duration * 90)
-        var expected = start
-        for step in 1...max(1, steps) {
-            let now = CGEvent(source: nil)?.location ?? expected
-            if step > 3 && hypot(now.x - expected.x, now.y - expected.y) > 40 { return false }
-            let t = Double(step) / Double(max(1, steps))
-            let eased = CGFloat(t < 0.5 ? 4 * t * t * t : 1 - pow(-2 * t + 2, 3) / 2)
-            let point = CGPoint(x: start.x + (target.x - start.x) * eased, y: start.y + (target.y - start.y) * eased)
-            CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: point,
-                    mouseButton: .left)?.post(tap: .cghidEventTap)
-            expected = point
-            show(at: point)
-            pause(duration / Double(max(1, steps)))
-        }
-        pause(0.12)
-        let settled = CGEvent(source: nil)?.location ?? target
-        return hypot(settled.x - target.x, settled.y - target.y) <= 40
-    }
+/// Put the pointer back where the user had it, without generating a mouse event.
+func restorePointer(_ point: CGPoint?) {
+    guard let point = point else { return }
+    CGWarpMouseCursorPosition(point)
+    CGAssociateMouseAndMouseCursorPosition(1)
 }
 
 func owner(at point: CGPoint) -> pid_t? {
@@ -316,6 +259,9 @@ let keyCodes: [String: CGKeyCode] = [
 // MARK: - Commands
 
 switch command {
+case "overlay":
+    runOverlay()
+
 case "status":
     if input["prompt"] as? Bool == true {
         let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
@@ -338,28 +284,32 @@ case "focused":
     guard let pid = number("pid") else { fail("No app was given.") }
     emit(["success": true, "focused": focused(pid: pid_t(pid))])
 
-case "click", "move":
+case "click":
     requireTrust()
     guard let x = number("x"), let y = number("y"), let pid = number("pid") else { fail("No target was given.") }
     let target = CGPoint(x: x, y: y)
     if !belongs(target, to: pid_t(pid)) { fail("Something else is covering that spot, so I did not click.", "covered") }
-    let pointer = Pointer()
-    if !pointer.glide(to: target) { fail("You moved the mouse, so I stopped.", "taken_over") }
-    if command == "click" {
-        if owner(at: target) != pid_t(pid) { fail("The screen changed, so I did not click.", "covered") }
-        let right = input["right"] as? Bool == true
-        let count = Int(number("count") ?? 1)
-        for click in 1...max(1, min(2, count)) {
-            for type in right ? [CGEventType.rightMouseDown, .rightMouseUp] : [.leftMouseDown, .leftMouseUp] {
-                let event = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: target,
-                                    mouseButton: right ? .right : .left)
-                event?.setIntegerValueField(.mouseEventClickState, value: Int64(click))
-                event?.post(tap: .cghidEventTap)
-                Thread.sleep(forTimeInterval: 0.035)
-            }
+    if !waitStill(number("travel") ?? 0) { fail("You moved the mouse, so I stopped.", "taken_over") }
+    let home = pointerLocation()
+    movePointer(to: target)
+    Thread.sleep(forTimeInterval: 0.04)
+    if owner(at: target) != pid_t(pid) {
+        restorePointer(home)
+        fail("The screen changed, so I did not click.", "covered")
+    }
+    let right = input["right"] as? Bool == true
+    let count = Int(number("count") ?? 1)
+    for click in 1...max(1, min(2, count)) {
+        for type in right ? [CGEventType.rightMouseDown, .rightMouseUp] : [.leftMouseDown, .leftMouseUp] {
+            let event = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: target,
+                                mouseButton: right ? .right : .left)
+            event?.setIntegerValueField(.mouseEventClickState, value: Int64(click))
+            event?.post(tap: .cghidEventTap)
+            Thread.sleep(forTimeInterval: 0.035)
         }
     }
-    pointer.ripple(at: target)
+    Thread.sleep(forTimeInterval: 0.09)   // let the app take the click before the pointer leaves
+    restorePointer(home)
     emit(["success": true])
 
 case "type":
@@ -411,13 +361,19 @@ case "scroll":
     }
     let target = CGPoint(x: x, y: y)
     if owner(at: target) != pid_t(pid) { fail("Something else is covering that window.", "covered") }
-    let pointer = Pointer()
-    if !pointer.glide(to: target) { fail("You moved the mouse, so I stopped.", "taken_over") }
+    if !waitStill(number("travel") ?? 0) { fail("You moved the mouse, so I stopped.", "taken_over") }
+    let home = pointerLocation()
+    movePointer(to: target)
     for _ in 0..<8 {
-        CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 1, wheel1: Int32(lines / 8), wheel2: 0,
-                wheel3: 0)?.post(tap: .cghidEventTap)
-        pointer.pause(0.025)
+        let event = CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 1, wheel1: Int32(lines / 8),
+                            wheel2: 0, wheel3: 0)
+        event?.location = target
+        event?.post(tap: .cghidEventTap)
+        // Moving the mouse mid-scroll leaves it with the user.
+        if !waitStill(0.03) { fail("You moved the mouse, so I stopped.", "taken_over") }
     }
+    Thread.sleep(forTimeInterval: 0.12)
+    restorePointer(home)
     emit(["success": true])
 
 case "ocr":
@@ -431,7 +387,8 @@ case "ocr":
         guard let best = observation.topCandidates(1).first else { return nil }
         let box = observation.boundingBox
         // Vision measures from the bottom; the screen measures from the top.
-        return ["label": String(best.string.prefix(80)), "cx": Double(box.midX), "cy": Double(1 - box.midY)]
+        return ["label": String(best.string.prefix(80)), "cx": Double(box.midX), "cy": Double(1 - box.midY),
+                "w": Double(box.width), "h": Double(box.height)]
     }
     emit(["success": true, "lines": lines])
 
