@@ -1,0 +1,180 @@
+/*
+ * Visual polish, loaded last. Layout, wording and behaviour stay as they are;
+ * this only refines spacing, surfaces, controls and type. Removing its <link>
+ * in index.html restores the earlier look.
+ */
+:root {
+  --r-sm: 8px;
+  --r-md: 12px;
+  --r-lg: 16px;
+  --hairline: oklch(78% 0.07 210 / 0.12);
+  --hairline-strong: oklch(78% 0.08 210 / 0.24);
+  --glass: oklch(80% 0.06 215 / 0.045);
+  --glass-hover: oklch(80% 0.09 210 / 0.1);
+  --glow: oklch(80% 0.12 207 / 0.35);
+  --ease: cubic-bezier(0.16, 1, 0.3, 1);
+  --background: oklch(10.5% 0.018 232);
+  --muted-foreground: oklch(66% 0.018 220);
+}
+
+body { text-rendering: optimizeLegibility; font-feature-settings: "tnum" 1; }
+
+button:focus-visible, input:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
+.composer-form-row .command-field input:focus-visible { outline: none; }
+
+/* The window already has a native title bar, so the drawn copy is not shown. */
+.titlebar { display: none; }
+.jarvis-window { background: radial-gradient(120% 90% at 22% 0%, oklch(18% 0.035 228), var(--background) 62%); }
+.workspace-grid { height: 100%; gap: 10px; padding: 10px; }
+
+.instrument-panel, .workspace-panel {
+  border-radius: var(--r-lg);
+  border-color: var(--hairline);
+  box-shadow: inset 0 1px 0 oklch(100% 0 0 / 0.035), 0 18px 40px oklch(5% 0.02 230 / 0.45);
+}
+.instrument-panel {
+  padding: 20px 20px 16px;
+  background: radial-gradient(70% 45% at 50% 48%, oklch(30% 0.06 220 / 0.28), transparent 72%), var(--panel-fill);
+}
+
+/* Brand, clock and gauges */
+.brand { text-shadow: 0 0 24px var(--glow); letter-spacing: 0.08em; font-size: 28px; }
+.hud-strip { grid-template-columns: 1.35fr repeat(4, 1fr); gap: 10px; margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--hairline); }
+.hud-clock span { font-size: 22px; letter-spacing: 0.02em; text-shadow: 0 0 14px var(--glow); }
+.hud-gauge { padding: 7px 9px 8px; border: 1px solid var(--hairline); border-radius: var(--r-sm); background: var(--glass); row-gap: 2px; }
+.hud-gauge i { height: 3px; margin-top: 4px; border-radius: 3px; }
+.hud-gauge.alert { border-color: oklch(70% 0.18 25 / 0.45); }
+
+.reactor { width: min(100%, calc(100dvh - 330px), 440px); }
+.reactor-center span { font-size: 13px; letter-spacing: 0.28em; margin-right: -0.28em; }
+.reactor-center small { margin-top: 5px; letter-spacing: 0.18em; }
+.ring-grid { stroke: oklch(40% 0.035 215 / 0.75); }
+
+.activity-feed { line-height: 16px; padding-left: 2px; }
+.activity-feed li + li + li { opacity: 0.38; }
+
+/* Status readouts: given room, and wrapped rather than cut off. */
+.telemetry { grid-template-columns: minmax(0, 0.9fr) minmax(0, 1.45fr) minmax(0, 1.35fr); border-top-color: var(--hairline); padding-top: 12px; }
+.telemetry-column { border-right-color: var(--hairline); padding: 0 10px; }
+.metric + .metric { border-top-color: var(--hairline); }
+.technical-label { font-size: 9.5px; letter-spacing: 0.11em; white-space: nowrap; }
+.metric-value { font-size: 11px; line-height: 1.45; white-space: normal; overflow-wrap: anywhere; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; margin-top: 3px; }
+.metric:first-child .metric-value:has(.status-dot) { display: flex; align-items: center; }
+.status-dot { flex-shrink: 0; }
+
+/* Header controls share one shape and size. */
+.workspace-header { min-height: 62px; padding: 10px 16px; border-bottom-color: var(--hairline); background: var(--glass); }
+.header-audio-controls { gap: 8px; }
+.squircle-btn {
+  width: 40px; height: 40px; border-radius: var(--r-md); border-width: 1px;
+  border-color: oklch(80% 0.12 207 / 0.55); background: oklch(77% 0.1 207 / 0.12); color: var(--primary);
+  box-shadow: 0 0 16px oklch(77% 0.12 207 / 0.16);
+  transition: background-color 0.2s var(--ease), border-color 0.2s var(--ease), box-shadow 0.2s var(--ease), transform 0.12s var(--ease);
+}
+.squircle-btn:hover { background: oklch(77% 0.1 207 / 0.2); box-shadow: 0 0 20px oklch(77% 0.12 207 / 0.28); }
+#mic-btn.muted, #mic-btn.off, #mic-btn:not(.active),
+#speaker-btn.muted, #speaker-btn.off, #speaker-btn:not(.active) {
+  border: 1px solid oklch(70% 0.18 25 / 0.45); background: oklch(70% 0.18 25 / 0.1); color: oklch(76% 0.15 25); box-shadow: none;
+}
+#mic-btn.muted:hover, #mic-btn.off:hover, #mic-btn:not(.active):hover,
+#speaker-btn.muted:hover, #speaker-btn.off:hover, #speaker-btn:not(.active):hover {
+  background: oklch(70% 0.18 25 / 0.18); box-shadow: 0 0 14px oklch(70% 0.18 25 / 0.2);
+}
+.wake-btn, .clear-chat-button {
+  height: 40px; padding: 0 14px; border-radius: var(--r-md); border: 1px solid var(--hairline); background: var(--glass);
+  transition: color 0.2s var(--ease), background-color 0.2s var(--ease), border-color 0.2s var(--ease), box-shadow 0.2s var(--ease);
+}
+.wake-btn:hover { color: var(--foreground); background: var(--glass-hover); border-color: var(--hairline-strong); }
+.wake-btn.on { color: var(--primary); border-color: oklch(80% 0.12 207 / 0.55); background: oklch(77% 0.1 207 / 0.12); box-shadow: 0 0 16px oklch(77% 0.12 207 / 0.18); }
+.clear-chat-button:hover { border-color: oklch(70% 0.18 25 / 0.45); }
+
+/* Conversation */
+.chat-scroll { padding: 22px 20px 16px; scroll-behavior: smooth; -webkit-mask-image: linear-gradient(180deg, transparent, #000 22px); mask-image: linear-gradient(180deg, transparent, #000 22px); }
+.chat-scroll::-webkit-scrollbar-thumb { background: var(--hairline-strong); }
+.chat-scroll { scrollbar-color: var(--hairline-strong) transparent; }
+.user-message-wrap { max-width: 82%; margin-top: 18px; }
+.user-message {
+  width: auto; max-width: 100%; overflow-wrap: anywhere; padding: 10px 15px;
+  border-radius: var(--r-lg) var(--r-lg) 5px var(--r-lg);
+  border-color: oklch(80% 0.12 207 / 0.22); background: linear-gradient(135deg, oklch(77% 0.1 207 / 0.17), oklch(60% 0.09 235 / 0.1));
+}
+.agent-message-wrap { margin-top: 20px; }
+.agent-label { gap: 11px; letter-spacing: 0.14em; font: 500 10px var(--font-mono); }
+.agent-avatar { width: 26px; height: 26px; background: oklch(77% 0.1 207 / 0.12); box-shadow: inset 0 0 0 1px var(--hairline-strong), 0 0 12px oklch(77% 0.12 207 / 0.15); }
+.agent-content { font-size: 14.5px; line-height: 1.55; max-width: 74ch; }
+.agent-content p { margin: 5px 0 8px; }
+.message-timestamp { font-size: 9.5px; opacity: 0.65; margin-top: 5px; }
+.chat-empty-state { opacity: 0.95; }
+.chat-empty-state svg { width: 34px; height: 34px; filter: drop-shadow(0 0 10px var(--glow)); }
+
+.turn-status { margin-bottom: 4px; }
+.source-row, .tool-row { gap: 6px; }
+.source-chip, .tool-chip { border-color: var(--hairline); background: var(--glass); padding: 4px 10px; border-radius: 999px; }
+.source-chip { transition: background-color 0.2s var(--ease), border-color 0.2s var(--ease); }
+.source-chip:hover { background: var(--glass-hover); border-color: var(--hairline-strong); }
+.tool-chip { color: var(--instrument-cyan); font-size: 9px; letter-spacing: 0.1em; }
+.tool-chip.fail { border-color: oklch(70% 0.18 25 / 0.4); background: oklch(70% 0.18 25 / 0.08); }
+
+/* Composer */
+.composer-area { padding: 12px 14px 10px; border-top-color: var(--hairline); background: var(--glass); }
+.voice-dock { border-color: color-mix(in oklab, var(--voice-color) 38%, transparent); background: color-mix(in oklab, var(--voice-color) 7%, transparent); border-radius: var(--r-md); padding: 5px 14px; font-size: 10px; letter-spacing: 0.16em; }
+.voice-orb { width: 8px; height: 8px; flex-shrink: 0; }
+.voice-dock canvas { opacity: 0.85; }
+.protocol-bar { gap: 6px; margin-bottom: 10px; }
+.protocol-bar button { border-color: var(--hairline); background: var(--glass); border-radius: 999px; padding: 5px 12px; font-size: 9.5px; transition: color 0.2s var(--ease), background-color 0.2s var(--ease), border-color 0.2s var(--ease); }
+.protocol-bar button:hover { background: var(--glass-hover); border-color: var(--hairline-strong); }
+.composer-form-row { gap: 8px; }
+.composer-form-row .command-field { border-radius: var(--r-md); border-color: var(--hairline); background: oklch(8% 0.015 230 / 0.6); height: 46px; padding: 0 8px; }
+.composer-form-row .command-field:focus-within { border-color: oklch(80% 0.12 207 / 0.6); box-shadow: 0 0 0 3px oklch(77% 0.12 207 / 0.14); }
+.composer-form-row .command-field input { font-size: 14px; }
+.send-btn-action { height: 46px; padding: 0 20px; border-radius: var(--r-md); border: 1px solid transparent; background: linear-gradient(135deg, oklch(84% 0.11 200), oklch(70% 0.11 220)); box-shadow: 0 6px 18px oklch(75% 0.12 207 / 0.25); }
+.send-btn-action:disabled { opacity: 1; background: var(--glass); border-color: var(--hairline); color: var(--muted-foreground); }
+.composer-footnote { text-align: center; font-size: 10px; margin-top: 8px; opacity: 0.55; }
+
+/* The voice-mode frame is a hint at the edge, not a wash over the panels. */
+.voice-frame { box-shadow: inset 0 0 0 1px var(--voice-color), inset 0 0 22px color-mix(in oklab, var(--voice-color) 55%, transparent); }
+
+/* Start-up screen */
+.boot { background: radial-gradient(60% 55% at 50% 42%, oklch(20% 0.05 225), oklch(8% 0.015 232) 75%); }
+.boot-core { border-width: 6px; box-shadow: 0 0 34px var(--glow), inset 0 0 34px var(--glow); }
+.boot small { letter-spacing: 0.16em; text-transform: uppercase; font: 9px var(--font-mono); opacity: 0.7; }
+
+/* Full-screen voice mode: the orb, its state and the words sit together. */
+.stage { padding: 20px 26px 24px; background: radial-gradient(58% 52% at 50% 40%, oklch(23% 0.055 228), oklch(8% 0.016 235) 76%); }
+.stage-brand { font-size: 13px; text-shadow: 0 0 18px var(--glow); }
+#orb { width: min(48vh, 70vw); margin-top: auto; margin-bottom: -5vh; }
+.stage-state { padding: 6px 16px 6px 20px; border: 1px solid color-mix(in oklab, var(--voice-color) 32%, transparent); border-radius: 999px; background: color-mix(in oklab, var(--voice-color) 8%, transparent); font-size: 10px; position: relative; }
+.stage-captions { flex: 0 1 auto; min-height: 150px; margin-top: 22px; gap: 10px; }
+#stage-you { font-size: 14px; }
+#stage-jarvis { font-size: 21px; font-weight: 400; line-height: 1.5; text-wrap: balance; }
+.stage button { border-color: var(--hairline); background: var(--glass); padding: 10px 18px; transition: color 0.2s var(--ease), background-color 0.2s var(--ease), border-color 0.2s var(--ease); }
+.stage button:hover:not(:disabled) { background: var(--glass-hover); border-color: var(--hairline-strong); }
+.stage footer { margin-top: auto; padding: 8px; border: 1px solid var(--hairline); border-radius: 999px; background: oklch(8% 0.015 232 / 0.55); }
+.stage footer button.off { border-color: oklch(70% 0.18 25 / 0.5); background: oklch(70% 0.18 25 / 0.1); }
+
+/* Smaller windows, down to the 920 × 650 minimum */
+@media (max-width: 1100px) {
+  .workspace-header { font-size: inherit; padding: 10px 12px; }
+  .wake-btn, .clear-chat-button { padding: 0 10px; }
+  .hud-strip { grid-template-columns: 1.05fr repeat(4, 1fr); gap: 6px; }
+  .hud-clock span { font-size: 19px; }
+  .hud-gauge { padding: 6px 6px 7px; }
+  .hud-gauge span { letter-spacing: 0.04em; }
+  .hud-gauge b { font-size: 10px; }
+  .telemetry { grid-template-columns: minmax(0, 0.9fr) minmax(0, 1.4fr) minmax(0, 1.2fr); }
+  .telemetry-column { padding: 0 7px; }
+  .technical-label { font-size: 8.5px; letter-spacing: 0.06em; white-space: nowrap; }
+  .metric-value { font-size: 10px; }
+  .protocol-bar { gap: 5px; }
+  .protocol-bar button { padding: 5px 8px; font-size: 9px; letter-spacing: 0.03em; }
+}
+@media (max-height: 720px) {
+  .brand { font-size: 22px; }
+  .hud-strip { margin-top: 6px; padding-top: 8px; }
+  .instrument-panel { padding: 14px 16px 12px; }
+  .reactor { width: min(100%, calc(100dvh - 300px), 440px); }
+  .activity-feed { height: 34px; }
+  .composer-footnote { display: none; }
+  #orb { width: min(40vh, 60vw); min-height: 140px; }
+  .stage-captions { min-height: 110px; margin-top: 14px; }
+}
