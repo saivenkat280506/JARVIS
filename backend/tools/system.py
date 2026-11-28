@@ -12,6 +12,8 @@ import shutil
 import subprocess
 from typing import Any, Dict, Optional
 
+from agent.router import app_path, match_app
+
 _APP_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 .&+_-]{0,63}$")
 
 
@@ -67,8 +69,10 @@ def open_application(name: str) -> Dict[str, Any]:
     clean = name.strip()
     if not _APP_NAME.match(clean):
         return {"success": False, "error": "That is not a valid application name."}
+    clean = match_app(clean) or clean
+    path = app_path(clean)
     try:
-        res = _run(["/usr/bin/open", "-a", clean], timeout=10.0)
+        res = _run(["/usr/bin/open", path] if path else ["/usr/bin/open", "-a", clean], timeout=10.0)
     except (OSError, subprocess.SubprocessError) as exc:
         return {"success": False, "error": f"Could not launch '{clean}': {exc}"}
     if res.returncode != 0:

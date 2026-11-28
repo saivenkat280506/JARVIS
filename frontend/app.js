@@ -46,17 +46,15 @@ document.addEventListener("DOMContentLoaded", () => {
   let bridgeConnected = false;
   let currentState = "standby";
   let isProcessing = false;
-  let mediaRecorder = null;
-  let mediaStream = null;
-  let recordedChunks = [];
-  let isListeningWithMic = false;
+  let approvalPending = false;
   let speakerEnabled = true;
   let latestMeasuredLatency = null;
   let lastDiagnostics = null;
 
   const stateSubtitles = {
     standby: "READY",
-    listening: "MIC ACTIVE",
+    listening: "GO AHEAD",
+    hearing: "STANDING BY",
     thinking: "PROCESSING",
     speaking: "SYNTHESIZING"
   };
@@ -180,64 +178,46 @@ document.addEventListener("DOMContentLoaded", () => {
       telemetryStatusText.textContent = bridgeConnected ? state.toUpperCase() : "UNAVAILABLE";
     }
 
-    if (state === "listening") {
-      if (micBtn) {
-        micBtn.classList.add("active");
-        micBtn.setAttribute("aria-pressed", "true");
-      }
-    } else {
-      if (micBtn) {
-        micBtn.classList.remove("active");
-        micBtn.setAttribute("aria-pressed", "false");
-      }
-    }
   }
 
-  // --- 4. Speech Synthesis (TTS Audio Output) ---
-  let activeSpeech = 0;
+  // --- 4. Speech output (streamed and interruptible, see speech.js) ---
+  const player = new SpeechPlayer(BRIDGE_URL);
+  player.onerror = (err) => {
+    console.error("Speech output failed:", err);
+    window.JarvisHud?.log(`VOICE OUTPUT · ${err.message}`, false);
+  };
 
-  async function speakResponse(text, onComplete) {
-    if (!speakerEnabled) {
-      setState("standby");
-      if (onComplete) onComplete();
-      return;
+  function speakResponse(text) {
+    if (speakerEnabled) {
+      const chunker = new JarvisVAD.SentenceChunker((s) => player.say(s));
+      chunker.push(text);
+      chunker.flush();
     }
-    activeSpeech++;
-    try {
-      setState("speaking");
-      const response = await fetch(`${BRIDGE_URL}/api/voice/speak`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ text }),
-        signal: AbortSignal.timeout(300000),
-      });
-      if (!response.ok) throw new Error((await response.json()).detail || "Pocket TTS is unavailable");
-      const playback = await response.json();
-      if (!playback.played) throw new Error("Pocket TTS could not play through the system audio device.");
-      setState("standby");
-    } catch (err) {
-      console.error("Local Pocket TTS failed:", err);
-      if (transcriptionText) transcriptionText.textContent = `Speech output unavailable: ${err.message}`;
-      setState("standby");
-      if (onComplete) onComplete();
-    } finally {
-      activeSpeech--;
-    }
+    return player.drained();
   }
 
   function stopSpeech() {
-    fetch(`${BRIDGE_URL}/api/voice/stop`, { method: "POST" }).catch(() => {});
+    player.stop();
   }
 
-  // --- 5. Local Whisper microphone capture ---
+  // One place decides what the reactor shows while JARVIS is busy.
+  setInterval(() => {
+    const speaking = player.active && !player.paused;
+    const wanted = speaking ? "speaking" : isProcessing ? "thinking" : null;
+    if (wanted && currentState !== wanted) setState(wanted);
+    else if (!wanted && !player.active && (currentState === "speaking" || currentState === "thinking")) setState("standby");
+  }, 80);
+
+  // --- 5. Microphone button state (capture lives in voice.js) ---
+  let voiceModeOn = false;
 
   function updateMicUI() {
     if (!micBtn) return;
-    if (isListeningWithMic) {
+    if (voiceModeOn) {
       micBtn.classList.add("active");
       micBtn.classList.remove("muted", "off");
       micBtn.setAttribute("aria-pressed", "true");
-      micBtn.setAttribute("title", "Microphone: Active listening (Click to mute)");
+      micBtn.setAttribute("title", "Voice mode on (click to turn off)");
       if (micIconBox) {
         micIconBox.innerHTML = `
           <svg id="mic-icon" xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -251,7 +231,7 @@ document.addEventListener("DOMContentLoaded", () => {
       micBtn.classList.remove("active");
       micBtn.classList.add("muted");
       micBtn.setAttribute("aria-pressed", "false");
-      micBtn.setAttribute("title", "Microphone: Muted / Idle (Click to activate)");
+      micBtn.setAttribute("title", "Voice mode off (click to turn on)");
       if (micIconBox) {
         micIconBox.innerHTML = `
           <svg id="mic-icon" xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -299,73 +279,6 @@ document.addEventListener("DOMContentLoaded", () => {
       }
     }
   }
-
-  micBtn.addEventListener("click", () => {
-    if (isProcessing) return;
-    stopSpeech();
-    if (isListeningWithMic && mediaRecorder) {
-      mediaRecorder.stop();
-      isListeningWithMic = false;
-      isProcessing = true;
-      sendBtn.disabled = true;
-      updateMicUI();
-      setState("thinking");
-      return;
-    }
-    if (!navigator.mediaDevices?.getUserMedia || !window.MediaRecorder) {
-      if (transcriptionContainer) transcriptionContainer.style.display = "flex";
-      if (transcriptionText) transcriptionText.textContent = "Microphone recording is unavailable in this WebView.";
-      return;
-    }
-    isProcessing = true;
-    sendBtn.disabled = true;
-    navigator.mediaDevices.getUserMedia({ audio: true }).then((stream) => {
-      isProcessing = false;
-      sendBtn.disabled = !commandInput.value.trim();
-      mediaStream = stream;
-      recordedChunks = [];
-      const mimeType = MediaRecorder.isTypeSupported("audio/webm;codecs=opus") ? "audio/webm;codecs=opus" : "";
-      mediaRecorder = new MediaRecorder(stream, mimeType ? { mimeType } : undefined);
-      mediaRecorder.ondataavailable = (event) => { if (event.data.size) recordedChunks.push(event.data); };
-      mediaRecorder.onstop = async () => {
-        isListeningWithMic = false;
-        stream.getTracks().forEach(track => track.stop());
-        mediaStream = null;
-        try {
-          if (transcriptionText) transcriptionText.textContent = "Transcribing locally with Whisper…";
-          const clip = new Blob(recordedChunks, { type: mediaRecorder.mimeType || "audio/webm" });
-          const response = await fetch(`${BRIDGE_URL}/api/voice/transcribe`, {
-            method: "POST", headers: { "Content-Type": clip.type }, body: clip,
-            signal: AbortSignal.timeout(180000),
-          });
-          const result = await response.json();
-          if (!response.ok) throw new Error(result.detail || "Whisper transcription failed");
-          const transcript = (result.text || "").trim();
-          if (transcriptionText) transcriptionText.textContent = transcript || "No speech detected. Try again.";
-          isProcessing = false;
-          if (transcript) submitCommand(transcript);
-          else { sendBtn.disabled = !commandInput.value.trim(); setState("standby"); }
-        } catch (error) {
-          isProcessing = false;
-          sendBtn.disabled = !commandInput.value.trim();
-          if (transcriptionText) transcriptionText.textContent = `Whisper unavailable: ${error.message}`;
-          setState("standby");
-        }
-      };
-      mediaRecorder.start();
-      isListeningWithMic = true;
-      updateMicUI();
-      setState("listening");
-      if (transcriptionContainer) transcriptionContainer.style.display = "flex";
-      if (transcriptionText) transcriptionText.textContent = "Listening… click the microphone again to send.";
-    }).catch((error) => {
-      isProcessing = false;
-      sendBtn.disabled = !commandInput.value.trim();
-      if (transcriptionContainer) transcriptionContainer.style.display = "flex";
-      if (transcriptionText) transcriptionText.textContent = `Microphone permission failed: ${error.message}`;
-      setState("standby");
-    });
-  });
 
   if (speakerBtn) {
     speakerBtn.addEventListener("click", () => {
@@ -445,6 +358,65 @@ document.addEventListener("DOMContentLoaded", () => {
     return String(value ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
   }
 
+  function agentElement(msg, timeStr) {
+    const wrap = document.createElement("div");
+    wrap.className = "agent-message-wrap";
+    wrap.innerHTML = `
+      <div class="agent-message">
+        <div class="agent-label">
+          <div class="agent-avatar">
+            <svg xmlns="http://www.w3.org/2000/svg" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M2 10v3M6 6v11M10 3v18M14 8v7M18 5v13M22 10v3"></path>
+            </svg>
+          </div>
+          <span>JARVIS</span>
+        </div>
+        <div class="agent-content">
+          <div class="turn-status"></div>
+          <p><span class="stream-text"></span></p>
+          <div class="source-row"></div>
+          <div class="tool-row"></div>
+        </div>
+      </div>
+      <div class="message-timestamp agent-timestamp"></div>`;
+    wrap.querySelector(".message-timestamp").textContent = timeStr;
+    msg.el = wrap;
+    paintAgent(msg);
+    return wrap;
+  }
+
+  // Updates one reply in place while it streams in.
+  function paintAgent(msg) {
+    const el = msg.el;
+    if (!el) return;
+    const status = el.querySelector(".turn-status");
+    status.textContent = msg.status || "";
+    status.hidden = !msg.status;
+    const text = el.querySelector(".stream-text");
+    text.textContent = msg.text || msg.content || "";
+    text.classList.toggle("live", Boolean(msg.streaming && (msg.text || "")));
+    const sources = el.querySelector(".source-row");
+    if (sources.childElementCount !== (msg.sources || []).length) {
+      sources.replaceChildren(...(msg.sources || []).map((source, i) => {
+        const chip = document.createElement("button");
+        chip.type = "button";
+        chip.className = "source-chip";
+        chip.textContent = `${i + 1} · ${source.domain}`;
+        chip.title = source.title;
+        chip.addEventListener("click", () => openSource(source.url));
+        return chip;
+      }));
+    }
+    el.querySelector(".tool-row").innerHTML = (msg.tools || []).map((t) =>
+      `<span class="tool-chip${t.ok === false ? " fail" : ""}">${escapeHtml(String(t.tool || "tool").replace(/_/g, " "))}</span>`).join("");
+  }
+
+  function openSource(url) {
+    fetch(`${BRIDGE_URL}/api/open`, {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ url }),
+    }).catch((err) => console.warn("Could not open the source:", err));
+  }
+
   function renderMessages(messages) {
     chatScroll.innerHTML = "";
     if (!messages || messages.length === 0) {
@@ -478,49 +450,7 @@ document.addEventListener("DOMContentLoaded", () => {
         wrap.appendChild(stamp);
         chatScroll.appendChild(wrap);
       } else {
-        const wrap = document.createElement("div");
-        wrap.className = "agent-message-wrap";
-
-        const agentDiv = document.createElement("div");
-        agentDiv.className = "agent-message";
-
-        // Render tool badges only when actual tools were invoked
-        let toolHtml = "";
-        if (msg.tools && msg.tools.length > 0) {
-          toolHtml = `
-            <div style="display:flex; flex-wrap:wrap; gap:6px; margin-top:8px;">
-              ${msg.tools.map(t => `<span style="font-family:var(--font-mono); font-size:10px; background:rgba(34,211,238,0.12); color:var(--primary); padding:2px 8px; border-radius:4px; border:1px solid rgba(34,211,238,0.25);">TOOL: ${escapeHtml(t.tool || "EXEC")} (${t.latency_ms || 1}ms)</span>`).join("")}
-            </div>
-          `;
-        }
-
-        agentDiv.innerHTML = `
-          <div class="agent-label">
-            <div class="agent-avatar">
-              <svg xmlns="http://www.w3.org/2000/svg" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                <path d="M2 10v3"></path>
-                <path d="M6 6v11"></path>
-                <path d="M10 3v18"></path>
-                <path d="M14 8v7"></path>
-                <path d="M18 5v13"></path>
-                <path d="M22 10v3"></path>
-              </svg>
-            </div>
-            <span>JARVIS</span>
-          </div>
-          <div class="agent-content">
-            <p>${escapeHtml(msg.text || msg.content)}</p>
-            ${toolHtml}
-          </div>
-        `;
-
-        const stamp = document.createElement("div");
-        stamp.className = "message-timestamp agent-timestamp";
-        stamp.textContent = timeStr;
-
-        wrap.appendChild(agentDiv);
-        wrap.appendChild(stamp);
-        chatScroll.appendChild(wrap);
+        chatScroll.appendChild(agentElement(msg, timeStr));
       }
     });
 
@@ -530,7 +460,7 @@ document.addEventListener("DOMContentLoaded", () => {
   // Clear Chat Button Handler
   if (clearChatBtn) {
     clearChatBtn.addEventListener("click", async () => {
-      stopSpeech();
+      interrupt();
       chatHistory = [];
       renderMessages([]);
       try {
@@ -571,199 +501,175 @@ document.addEventListener("DOMContentLoaded", () => {
 
   // --- 8. Command Input Handlers ---
   commandInput.addEventListener("input", () => {
-    sendBtn.disabled = !commandInput.value.trim() || isProcessing;
+    sendBtn.disabled = !commandInput.value.trim();
   });
 
-  // --- 9. Interactive Command Submission & Execution ---
+  // --- 9. A streaming, interruptible turn ---
+  let currentTurn = null;
+  const emit = (name, detail) => window.dispatchEvent(new CustomEvent(name, { detail }));
+
+  function interrupt() {
+    if (currentTurn) {
+      currentTurn.cancel();
+      currentTurn = null;
+      isProcessing = false;
+    }
+    player.stop();
+    emit("jarvis:interrupted", {});
+  }
+
+  async function waitForModel(reply, signal) {
+    if (!bridgeConnected) await checkBridgeStatus();
+    const started = performance.now();
+    while (!signal.aborted && performance.now() - started < 600000) {
+      if (!bridgeConnected) throw new Error("The JARVIS backend is offline. Restart the app.");
+      const state = lastDiagnostics?.router?.ollama_state || "ready";
+      if (state === "ready") return;
+      if (!["starting", "loading", "downloading"].includes(state)) {
+        throw new Error(`The local model could not start: ${lastDiagnostics?.router?.ollama_error || state}.`);
+      }
+      reply.status = `Starting the local model (${state})…`;
+      paintAgent(reply);
+      await new Promise((r) => setTimeout(r, 1000));
+      await checkBridgeStatus();
+    }
+  }
+
   async function submitCommand(query) {
-    if (!query || isProcessing) return;
+    if (!query) return;
+    interrupt();
 
-    stopSpeech();
-
-    // Append User Message with timestamp
-    const nowIso = new Date().toISOString();
-    chatHistory.push({ role: "user", text: query, created_at: nowIso });
+    const now = new Date().toISOString();
+    const reply = { role: "agent", text: "", status: "Thinking…", streaming: true, tools: [], sources: [], created_at: now };
+    chatHistory.push({ role: "user", text: query, created_at: now }, reply);
     renderMessages(chatHistory);
     commandInput.value = "";
     sendBtn.disabled = true;
-
-    // Set Thinking State
     isProcessing = true;
+    approvalPending = false;
     setState("thinking");
+    emit("jarvis:turn", { query });
 
-    // Temporary thinking spinner in chat
-    const thinkingIndicator = document.createElement("div");
-    thinkingIndicator.id = "thinking-indicator";
-    thinkingIndicator.className = "agent-message";
-    thinkingIndicator.innerHTML = `
-      <div class="agent-label">
-        <div class="agent-avatar">
-          <svg class="animate-spin" xmlns="http://www.w3.org/2000/svg" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M21 12a9 9 0 1 1-6.219-8.56"></path>
-          </svg>
-        </div>
-        <span>JARVIS <span>• PROCESSING</span></span>
-      </div>
-      <div class="agent-content" style="padding-top: 6px; color: var(--muted-foreground); font-size: 13px;">
-        Generating a response locally…
-      </div>
-    `;
-    chatScroll.appendChild(thinkingIndicator);
-    chatScroll.scrollTop = chatScroll.scrollHeight;
+    const controller = new AbortController();
+    const turn = {
+      cancel() {
+        controller.abort();
+        reply.status = "Interrupted";
+        reply.streaming = false;
+        paintAgent(reply);
+      },
+    };
+    currentTurn = turn;
+    const chunker = new JarvisVAD.SentenceChunker((sentence) => {
+      if (speakerEnabled && !controller.signal.aborted) player.say(sentence);
+    });
+    const started = performance.now();
 
-    let responseText = "";
-    let toolsUsed = [];
-
-    // Real execution via Backend Bridge
-    if (!bridgeConnected) await checkBridgeStatus();
-    if (bridgeConnected) {
-      const modelStartedAt = performance.now();
-      let modelState = lastDiagnostics?.router?.ollama_state || "ready";
-      while (["starting", "loading", "downloading"].includes(modelState) && performance.now() - modelStartedAt < 600000) {
-        const progress = thinkingIndicator.querySelector(".agent-content");
-        if (progress) progress.textContent = `Starting local ${lastDiagnostics?.router?.model || "Qwen"} model…`;
-        await new Promise(resolve => setTimeout(resolve, 1000));
-        await checkBridgeStatus();
-        modelState = lastDiagnostics?.router?.ollama_state || "error";
-        if (!bridgeConnected) break;
-      }
-      if (!bridgeConnected) {
-        responseText = "JARVIS lost its connection to the local backend while the model was starting.";
-      } else if (modelState !== "ready") {
-        responseText = `JARVIS could not start its local Qwen model: ${lastDiagnostics?.router?.ollama_error || modelState}.`;
-      } else {
-      const tReq = performance.now();
-      try {
-        const resp = await fetch(`${BRIDGE_URL}/api/chat`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ message: query, conversation_id: "deck_session" }),
-          signal: AbortSignal.timeout(300000),
-        });
-
-        if (resp.ok) {
-          const result = await resp.json();
-          responseText = result.response || "Task completed.";
-          toolsUsed = result.tools_used || [];
-          window.dispatchEvent(new CustomEvent("jarvis:tools", { detail: toolsUsed }));
-          const measuredMs = result.latency_ms || Math.round(performance.now() - tReq);
-          latestMeasuredLatency = Math.round(measuredMs);
-          if (telemetryLatency) telemetryLatency.textContent = `${latestMeasuredLatency}ms`;
-        } else {
-          const errorBody = await resp.json().catch(() => ({}));
-          responseText = `JARVIS could not answer: ${errorBody.detail || `backend returned ${resp.status}`}`;
+    function handle(event) {
+      if (controller.signal.aborted) return;
+      if (event.type === "delta") {
+        if (!reply.text) {
+          latestMeasuredLatency = Math.round(performance.now() - started);
+          reply.status = "";
         }
-      } catch (err) {
-        console.warn("Backend bridge request timed out or failed:", err);
-        bridgeConnected = false;
-        responseText = `JARVIS could not reach its local model: ${err.message}`;
+        reply.text += event.text;
+        chunker.push(event.text);
+      } else if (event.type === "status") {
+        reply.status = `${event.text}…`;
+        // Say something while a slow lookup runs, as a person would.
+        if (event.text.startsWith("Searching") && !reply.text && !reply.filler && speakerEnabled) {
+          reply.filler = true;
+          player.say("Let me look that up.");
+        }
+      } else if (event.type === "plan") {
+        reply.status = `${event.steps.length} steps: ${event.steps.map((s) => s.text).join(" → ")}`;
+      } else if (event.type === "step") {
+        chunker.flush();
+      } else if (event.type === "tool") {
+        reply.tools.push(event);
+        emit("jarvis:tools", [event]);
+      } else if (event.type === "sources") {
+        reply.sources = reply.sources.concat(event.items);
+      } else if (event.type === "approval") {
+        approvalPending = true;
+      } else if (event.type === "corrected") {
+        window.JarvisHud?.log(event.text.toUpperCase());
       }
-      }
-    } else {
-      responseText = "JARVIS backend is offline. Restart the desktop app and check its local service status.";
+      paintAgent(reply);
+      chatScroll.scrollTop = chatScroll.scrollHeight;
+      emit("jarvis:event", { ...event, reply });
     }
 
-    // Remove thinking indicator
-    const ind = document.getElementById("thinking-indicator");
-    if (ind) ind.remove();
-
-    // Stream JARVIS response progressively into DOM with streaming cursor & synchronized TTS
-    const replyIso = new Date().toISOString();
-    const timeStr = formatTimestamp(replyIso);
-
-    const wrap = document.createElement("div");
-    wrap.className = "agent-message-wrap";
-
-    const agentDiv = document.createElement("div");
-    agentDiv.className = "agent-message";
-
-    agentDiv.innerHTML = `
-      <div class="agent-label">
-        <div class="agent-avatar">
-          <svg xmlns="http://www.w3.org/2000/svg" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M2 10v3"></path>
-            <path d="M6 6v11"></path>
-            <path d="M10 3v18"></path>
-            <path d="M14 8v7"></path>
-            <path d="M18 5v13"></path>
-            <path d="M22 10v3"></path>
-          </svg>
-        </div>
-        <span>JARVIS</span>
-      </div>
-      <div class="agent-content">
-        <p><span class="stream-text"></span><span class="streaming-cursor"></span></p>
-        <div class="tool-badges-slot"></div>
-      </div>
-    `;
-
-    const stamp = document.createElement("div");
-    stamp.className = "message-timestamp agent-timestamp";
-    stamp.textContent = timeStr;
-
-    wrap.appendChild(agentDiv);
-    wrap.appendChild(stamp);
-    chatScroll.appendChild(wrap);
-    chatScroll.scrollTop = chatScroll.scrollHeight;
-
-    const streamText = agentDiv.querySelector(".stream-text");
-    const streamCursor = agentDiv.querySelector(".streaming-cursor");
-    const toolBadgesSlot = agentDiv.querySelector(".tool-badges-slot");
-
-    // Start voice response playback
-    speakResponse(responseText);
-
-    // Progressive streaming of words with animated cursor
-    const words = responseText.split(" ");
-    let wordIdx = 0;
-    let accumulated = "";
-
-    await new Promise((resolve) => {
-      const streamInterval = setInterval(() => {
-        if (wordIdx < words.length) {
-          accumulated += (wordIdx === 0 ? "" : " ") + words[wordIdx];
-          if (streamText) streamText.textContent = accumulated;
-          chatScroll.scrollTop = chatScroll.scrollHeight;
-          wordIdx++;
-        } else {
-          clearInterval(streamInterval);
-          if (streamCursor) streamCursor.remove();
-
-          if (toolsUsed && toolsUsed.length > 0 && toolBadgesSlot) {
-            toolBadgesSlot.innerHTML = `
-              <div style="display:flex; flex-wrap:wrap; gap:6px; margin-top:8px;">
-                ${toolsUsed.map(t => `<span style="font-family:var(--font-mono); font-size:10px; background:rgba(34,211,238,0.12); color:var(--primary); padding:2px 8px; border-radius:4px; border:1px solid rgba(34,211,238,0.25);">TOOL: ${escapeHtml(t.tool || "EXEC")} (${t.latency_ms || 1}ms)</span>`).join("")}
-              </div>
-            `;
-          }
-
-          chatHistory.push({
-            role: "agent",
-            text: responseText,
-            tools: toolsUsed,
-            created_at: replyIso,
-          });
-
-          isProcessing = false;
-          updateTelemetryUI();
-          resolve();
-        }
-      }, 26);
-    });
+    try {
+      await waitForModel(reply, controller.signal);
+      const response = await fetch(`${BRIDGE_URL}/api/chat/stream`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ message: query.slice(0, 2000), conversation_id: "deck_session" }),
+        signal: AbortSignal.any ? AbortSignal.any([controller.signal, AbortSignal.timeout(300000)]) : controller.signal,
+      });
+      if (!response.ok || !response.body) {
+        const body = await response.json().catch(() => ({}));
+        throw new Error(body.detail || `The backend returned ${response.status}.`);
+      }
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let pending = "";
+      for (;;) {
+        const { done, value } = await reader.read();
+        pending += decoder.decode(value || new Uint8Array(0), { stream: !done });
+        const lines = pending.split("\n");
+        pending = lines.pop();
+        lines.filter(Boolean).forEach((line) => handle(JSON.parse(line)));
+        if (done) break;
+      }
+    } catch (error) {
+      if (!controller.signal.aborted) {
+        console.warn("Turn failed:", error);
+        handle({ type: "delta", text: `JARVIS could not answer: ${error.message}` });
+      }
+    } finally {
+      if (!controller.signal.aborted) {
+        chunker.flush();
+        reply.streaming = false;
+        reply.status = "";
+        paintAgent(reply);
+        emit("jarvis:event", { type: "end", reply });
+      }
+      if (currentTurn === turn) {
+        currentTurn = null;
+        isProcessing = false;
+        updateTelemetryUI();
+        sendBtn.disabled = !commandInput.value.trim();
+      }
+    }
   }
 
-  // Hooks used by the HUD layer in jarvis.js
+  // Hooks used by the HUD, voice and stage layers
   window.JarvisCore = {
     bridgeUrl: BRIDGE_URL,
     submit: submitCommand,
+    interrupt,
     speak: speakResponse,
     stopSpeech,
     setState,
-    isBusy: () => isProcessing || activeSpeech > 0 || isListeningWithMic,
+    isBusy: () => isProcessing || player.active,
+    isSpeaking: () => player.active && !player.paused,
+    pauseSpeech: () => player.pause(),
+    resumeSpeech: () => player.resume(),
+    spokenText: () => player.recentText(),
+    speechEndedAt: () => player.endedAt,
+    outputLevel: () => player.level(),
+    state: () => currentState,
+    needsApproval: () => approvalPending,
+    setMic(on) {
+      voiceModeOn = on;
+      updateMicUI();
+    },
     isConnected: () => bridgeConnected,
     say(text) {
       chatHistory.push({ role: "agent", text, created_at: new Date().toISOString() });
       renderMessages(chatHistory);
+      emit("jarvis:said", { text });
       return speakResponse(text);
     },
   };

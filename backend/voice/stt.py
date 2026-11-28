@@ -438,8 +438,11 @@ class SpeechToTextEngine:
             audio = signal.resample(audio, target_samples).astype(np.float32)
 
         try:
+            # Vocabulary hint: improves names such as "Jarvis" without forcing them.
+            hint = {"initial_prompt": self.initial_prompt} if getattr(self, "initial_prompt", None) else {}
             segments, info = self.model.transcribe(
                 audio,
+                **hint,
                 language="en",
                 beam_size=1,
                 vad_filter=True,

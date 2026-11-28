@@ -33,3 +33,53 @@
 .boot li { animation: fadeIn 0.3s ease-out; }
 .boot li.fail { color: var(--destructive); }
 .boot small { color: var(--muted-foreground); font-size: 10px; }
+
+/* Voice mode: a framed glow and live waveform whose colour follows the state. */
+body { --voice-color: var(--muted-foreground); }
+body[data-voice="listening"] { --voice-color: oklch(82% 0.14 200); }
+body[data-voice="hearing"] { --voice-color: oklch(68% 0.09 250); }
+body[data-voice="thinking"] { --voice-color: var(--warning); }
+body[data-voice="speaking"] { --voice-color: var(--success); }
+.voice-dock { display: flex; align-items: center; gap: 10px; margin-bottom: 9px; padding: 6px 10px; border: 1px solid var(--voice-color); border-radius: 7px; color: var(--voice-color); font: 11px var(--font-mono); letter-spacing: 0.1em; transition: color 0.3s, border-color 0.3s; }
+.voice-dock canvas { flex: 1; min-width: 0; height: 28px; }
+.voice-orb { width: 10px; height: 10px; border-radius: 50%; background: currentColor; box-shadow: 0 0 10px currentColor; }
+.voice-frame { position: fixed; inset: 0; z-index: 50; pointer-events: none; opacity: 0; box-shadow: inset 0 0 0 2px var(--voice-color), inset 0 0 34px var(--voice-color); transition: opacity 0.4s, box-shadow 0.4s; }
+body[data-voice]:not([data-voice="off"]) .voice-frame { opacity: 0.55; animation: voice-breathe 3.2s ease-in-out infinite; }
+body[data-voice="listening"] .voice-frame { animation-duration: 1.4s; }
+body[data-voice="listening"] .voice-orb { animation: voice-breathe 1s ease-in-out infinite; }
+.reactor-hearing { --orbit-speed: 26s; }
+.status-dot.hearing { background: var(--instrument-blue); box-shadow: 0 0 8px var(--instrument-blue); }
+@keyframes voice-breathe { 50% { opacity: 0.2; } }
+
+.metric-value { overflow: hidden; text-overflow: ellipsis; }
+.telemetry-column { min-width: 0; }
+
+/* Streaming replies */
+.turn-status { margin-top: 6px; font: 11px var(--font-mono); color: var(--instrument-cyan); letter-spacing: 0.04em; }
+.stream-text.live::after { content: "▍"; color: var(--primary); animation: cursorBlink 0.75s infinite; }
+.source-row, .tool-row { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+.source-chip, .tool-chip { font: 10px var(--font-mono); border-radius: 4px; padding: 3px 8px; border: 1px solid var(--border); background: oklch(77% 0.1 207 / 0.1); color: var(--primary); }
+.source-chip { cursor: pointer; border-radius: 999px; }
+.source-chip:hover { border-color: var(--primary); }
+.tool-chip { text-transform: uppercase; }
+.tool-chip.fail { color: var(--destructive); }
+
+/* Full-screen voice mode */
+.stage { position: fixed; inset: 0; z-index: 40; display: flex; flex-direction: column; align-items: center; padding: 18px 24px 22px; background: radial-gradient(ellipse at 50% 38%, oklch(20% 0.04 230), oklch(9% 0.015 235) 70%); }
+.stage[hidden] { display: none; }
+.stage header { width: 100%; display: flex; justify-content: space-between; align-items: center; }
+.stage-brand { font: 15px var(--font-display); letter-spacing: 0.3em; color: var(--primary); }
+.stage button { border: 1px solid var(--border); background: oklch(77% 0.1 207 / 0.06); color: var(--foreground); border-radius: 999px; padding: 8px 16px; font: 10px var(--font-mono); letter-spacing: 0.1em; cursor: pointer; }
+.stage button:hover:not(:disabled) { border-color: var(--primary); color: var(--primary); }
+.stage button:disabled { opacity: 0.35; cursor: default; }
+#orb { width: min(46vh, 70vw); aspect-ratio: 1; flex-shrink: 1; min-height: 160px; }
+.stage-state { font: 12px var(--font-mono); letter-spacing: 0.35em; color: var(--voice-color); }
+.stage-captions { flex: 1; min-height: 0; width: min(760px, 100%); display: flex; flex-direction: column; align-items: center; gap: 8px; margin-top: 14px; text-align: center; overflow: hidden; }
+#stage-you { color: var(--muted-foreground); font-size: 15px; min-height: 22px; }
+#stage-you.partial { opacity: 0.65; font-style: italic; }
+#stage-jarvis { font-size: 20px; line-height: 1.45; max-height: 116px; overflow-y: auto; scrollbar-width: none; }
+#stage-status { font: 11px var(--font-mono); color: var(--instrument-cyan); max-width: 100%; }
+.stage .source-row { justify-content: center; }
+.stage .source-chip { padding: 4px 10px; }
+.stage footer { display: flex; gap: 10px; flex-wrap: wrap; justify-content: center; }
+.stage footer button.off { color: var(--destructive); border-color: var(--destructive); }

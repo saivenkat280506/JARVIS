@@ -15,7 +15,7 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
+from typing import Iterator, Optional
 
 import numpy as np
 import soundfile as sf
@@ -183,6 +183,20 @@ class TextToSpeechEngine:
         audio_np = audio_tensor.detach().cpu().numpy().astype(np.float32)
         sr = getattr(self._model, "sample_rate", self.sample_rate)
         return audio_np, sr, latency_sec
+
+    def stream_pcm(self, text: str, stop: threading.Event) -> Iterator[bytes]:
+        """Yield 16-bit mono audio as it is generated; set stop to cancel."""
+        clean_text = sanitize_text_for_speech(text)
+        if not clean_text:
+            return
+        with self._lock:
+            model = self.model
+            for chunk in model.generate_audio_stream(self._voice_state, clean_text,
+                                                     copy_state=True, stop=stop):
+                if stop.is_set():
+                    continue  # drain so the generator's worker threads finish cleanly
+                samples = np.clip(chunk.detach().cpu().numpy(), -1.0, 1.0)
+                yield (samples * 32767).astype("<i2").tobytes()
 
     def speak(self, text: str) -> TTSResult:
         """Synthesize text, write to a safe temp file, play via afplay, and clean up.

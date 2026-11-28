@@ -1,8 +1,9 @@
 """Asynchronous HTTP client for the local Ollama API."""
 from __future__ import annotations
 
+import json
 import logging
-from typing import Any, Dict, List, Optional, Protocol, runtime_checkable
+from typing import Any, AsyncIterator, Dict, List, Optional, Protocol, runtime_checkable
 from urllib.parse import urlsplit
 import ipaddress
 import httpx
@@ -107,6 +108,62 @@ class OllamaClient:
             return resp.status_code == 200
         except Exception:
             return False
+
+    def _payload(self, messages, options, model, stream: bool) -> Dict[str, Any]:
+        return {
+            "model": model or self.default_model,
+            "messages": messages,
+            "stream": stream,
+            "think": False,
+            "keep_alive": "30m",
+            "options": {"num_ctx": self.default_num_ctx, "temperature": 0.2,
+                        "num_predict": self.default_num_predict, **(options or {})},
+        }
+
+    async def stream_chat(
+        self,
+        messages: List[Dict[str, Any]],
+        options: Optional[Dict[str, Any]] = None,
+        model: Optional[str] = None,
+    ) -> AsyncIterator[str]:
+        """Yield the reply piece by piece as the model writes it. No tools."""
+        client = await self.get_client()
+        try:
+            async with client.stream("POST", f"{self.base_url}/api/chat",
+                                     json=self._payload(messages, options, model, True)) as response:
+                if response.status_code != 200:
+                    raise OllamaResponseError(f"Ollama returned HTTP {response.status_code}")
+                async for line in response.aiter_lines():
+                    if not line.strip():
+                        continue
+                    data = json.loads(line)
+                    if data.get("error"):
+                        raise OllamaResponseError(str(data["error"])[:200])
+                    piece = data.get("message", {}).get("content", "")
+                    if piece:
+                        yield piece
+                    if data.get("done"):
+                        break
+        except (httpx.HTTPError, json.JSONDecodeError) as exc:
+            raise OllamaError(f"Streaming failed: {type(exc).__name__}") from exc
+
+    async def chat_json(
+        self,
+        messages: List[Dict[str, Any]],
+        schema: Dict[str, Any],
+        options: Optional[Dict[str, Any]] = None,
+        model: Optional[str] = None,
+    ) -> Any:
+        """A reply constrained to the given JSON schema."""
+        client = await self.get_client()
+        payload = self._payload(messages, {"temperature": 0.0, **(options or {})}, model, False)
+        payload["format"] = schema
+        try:
+            response = await client.post(f"{self.base_url}/api/chat", json=payload)
+            response.raise_for_status()
+            return json.loads(response.json()["message"]["content"].split("</think>")[-1])
+        except (httpx.HTTPError, KeyError, ValueError) as exc:
+            raise OllamaError(f"Structured reply failed: {type(exc).__name__}") from exc
 
     async def chat(
         self,

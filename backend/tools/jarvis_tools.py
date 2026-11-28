@@ -19,6 +19,11 @@ from storage.memory import default_memory_store
 from storage.reminders import default_reminder_storage
 from tools.browser import open_website
 from tools.music import pause_music, play_music, stop_music
+from tools.computer import (
+    change_volume, create_note, find_files, list_running_apps, media_control,
+    open_folder, quit_application, set_dark_mode, type_text,
+)
+from tools.vision import look_at_screen, look_through_camera
 from tools.system import get_system_status, lock_screen, open_application, set_volume
 
 logger = logging.getLogger(__name__)
@@ -134,6 +139,39 @@ class ProtocolArgs(_Args):
     name: str = Field(..., min_length=1, max_length=64)
 
 
+class DeltaArgs(_Args):
+    delta: int = Field(..., ge=-100, le=100)
+
+
+class MediaArgs(_Args):
+    action: str = Field(..., pattern="^(playpause|next|previous)$")
+
+
+class NoteArgs(_Args):
+    text: str = Field(..., min_length=1, max_length=2000)
+
+
+class DarkArgs(_Args):
+    enabled: bool
+
+
+class FolderArgs(_Args):
+    name: str = Field(..., min_length=1, max_length=20)
+
+
+class FindArgs(_Args):
+    query: str = Field(..., min_length=2, max_length=100)
+
+
+class TypeArgs(_Args):
+    text: str = Field(..., min_length=1, max_length=500)
+    app: str = Field(..., min_length=1, max_length=64)
+
+
+class LookArgs(_Args):
+    question: str = Field(..., min_length=1, max_length=300)
+
+
 class RememberArgs(_Args):
     fact: str = Field(..., min_length=1, max_length=200)
 
@@ -164,6 +202,34 @@ def register_jarvis_tools(registry: ToolRegistry) -> ToolRegistry:
          schema("level", "integer", "Volume from 0 to 100"), set_volume, VolumeArgs, safe),
         ("lock_screen", "Lock the Mac by putting its display to sleep.",
          empty, lock_screen, NoArgs, safe),
+        ("look_at_screen",
+         "See the Mac screen right now. Use for questions about what is on screen.",
+         schema("question", "string", "What to find out"), look_at_screen, LookArgs, read),
+        ("look_through_camera",
+         "Take one camera snapshot. Use only when asked to look at the user or their surroundings.",
+         schema("question", "string", "What to find out"), look_through_camera, LookArgs, read),
+        ("quit_application", "Close a running Mac app.",
+         schema("name", "string", "Application name"), quit_application, AppArgs, safe),
+        ("list_running_apps", "List the apps that are open now.", empty, list_running_apps, NoArgs, read),
+        ("media_control", "Control Spotify or Apple Music.",
+         schema("action", "string", "playpause, next or previous"), media_control, MediaArgs,
+         RetrySafety.NON_IDEMPOTENT),
+        ("change_volume", "Raise or lower the volume by an amount.",
+         schema("delta", "integer", "Change from -100 to 100"), change_volume, DeltaArgs,
+         RetrySafety.NON_IDEMPOTENT),
+        ("create_note", "Write a new note in Apple Notes.",
+         schema("text", "string", "Note content"), create_note, NoteArgs, RetrySafety.NON_IDEMPOTENT),
+        ("set_dark_mode", "Switch macOS dark mode on or off.",
+         schema("enabled", "boolean", "true for dark"), set_dark_mode, DarkArgs, safe),
+        ("open_folder", "Open Downloads, Documents, Desktop or Pictures.",
+         schema("name", "string", "Folder name"), open_folder, FolderArgs, safe),
+        ("find_files", "Find files on this Mac by name.",
+         schema("query", "string", "Part of the file name"), find_files, FindArgs, read),
+        ("type_text", "Type text into an app, only when the user asks. Does not press Return.",
+         {"type": "object", "properties": {
+             "text": {"type": "string", "description": "Exact text to type"},
+             "app": {"type": "string", "description": "App to type into"}}, "required": ["text", "app"]},
+         type_text, TypeArgs, RetrySafety.NON_IDEMPOTENT),
         ("run_protocol", f"Run a named multi-step protocol. Available: {protocol_names}.",
          schema("name", "string", "Protocol name"), run_protocol, ProtocolArgs, safe),
         ("remember", "Save a lasting fact about the user when asked to remember it.",
