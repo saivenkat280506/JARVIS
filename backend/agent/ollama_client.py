@@ -129,6 +129,8 @@ class OllamaClient:
             "model": target_model,
             "messages": messages,
             "stream": False,
+            "think": False,
+            "keep_alive": "30m",
             "options": merged_options,
         }
         if tools:

@@ -5,9 +5,9 @@
  *  - 180-tick Concentric SVG Arc Reactor HUD
  *  - Responsive State Machine: STANDBY, LISTENING, THINKING, SPEAKING
  *  - Inner Ring Bounces on response (clean, bar-free center)
- *  - Speech Recognition (Microphone / STT via Web Speech API)
- *  - Speech Synthesis (Audio response / TTS with inner ring bounce sync)
- *  - Real-time Backend API Bridge to http://127.0.0.1:8000
+ *  - Speech Recognition (Microphone / local faster-whisper via backend)
+ *  - Speech Synthesis (Local Pocket TTS via backend)
+ *  - Real-time Backend API Bridge to http://127.0.0.1:8765
  *  - Dynamic Telemetry HUD with live diagnostic telemetry
  */
 
@@ -42,12 +42,13 @@ document.addEventListener("DOMContentLoaded", () => {
   const transcriptionText = document.getElementById("transcription-text");
 
   // --- Configuration & State ---
-  const BRIDGE_URL = "http://127.0.0.1:8000";
+  const BRIDGE_URL = "http://127.0.0.1:8765";
   let bridgeConnected = false;
   let currentState = "standby";
   let isProcessing = false;
-  let currentUtterance = null;
-  let speechRecognition = null;
+  let mediaRecorder = null;
+  let mediaStream = null;
+  let recordedChunks = [];
   let isListeningWithMic = false;
   let speakerEnabled = true;
   let latestMeasuredLatency = null;
@@ -92,7 +93,7 @@ document.addEventListener("DOMContentLoaded", () => {
     if (bridgeConnected && lastDiagnostics) {
       if (telemetryBridge) telemetryBridge.textContent = "READY";
       if (headerBridgeText) {
-        headerBridgeText.innerHTML = `<span style="color:var(--primary); font-weight:600;">ONLINE (PORT ${lastDiagnostics.bridge?.port || 8000})</span>`;
+        headerBridgeText.innerHTML = `<span style="color:var(--primary); font-weight:600;">ONLINE (PORT ${lastDiagnostics.bridge?.port || 8765})</span>`;
       }
 
       // Router provider & model
@@ -100,9 +101,10 @@ document.addEventListener("DOMContentLoaded", () => {
       const modelName = (routerData.model || lastDiagnostics.llm_model || "UNKNOWN").toUpperCase();
       const providerName = (routerData.provider || "OLLAMA").toUpperCase();
       const routerDisplay = routerData.display || `${providerName} / ${modelName}`;
+      const ollamaState = routerData.ollama_state || "starting";
       if (telemetryRouter) telemetryRouter.textContent = routerDisplay;
       if (headerRoutingText) {
-        headerRoutingText.textContent = routerData.ollama_online ? `AUTO-RESOLVE (${modelName})` : `LOCAL AGENT (${modelName})`;
+        headerRoutingText.textContent = ollamaState === "ready" ? `READY (${modelName})` : `${ollamaState.toUpperCase()} (${modelName})`;
       }
 
       // Voice engine state
@@ -183,95 +185,51 @@ document.addEventListener("DOMContentLoaded", () => {
         micBtn.classList.add("active");
         micBtn.setAttribute("aria-pressed", "true");
       }
-      if (micToggleLabel) micToggleLabel.textContent = "Microphone on";
     } else {
       if (micBtn) {
         micBtn.classList.remove("active");
         micBtn.setAttribute("aria-pressed", "false");
       }
-      if (micToggleLabel) micToggleLabel.textContent = "Microphone off";
     }
   }
 
   // --- 4. Speech Synthesis (TTS Audio Output) ---
-  function speakResponse(text, onComplete) {
+  let activeSpeech = 0;
+
+  async function speakResponse(text, onComplete) {
     if (!speakerEnabled) {
+      setState("standby");
       if (onComplete) onComplete();
       return;
     }
-
-    if (!window.speechSynthesis) {
-      setState("speaking");
-      const duration = Math.min(6000, Math.max(2500, text.length * 45));
-      setTimeout(() => {
-        setState("standby");
-        if (onComplete) onComplete();
-      }, duration);
-      return;
-    }
-
+    activeSpeech++;
     try {
-      window.speechSynthesis.cancel();
-
-      const spokenText = text
-        .replace(/```[\s\S]*?```/g, "Code block omitted.")
-        .replace(/`([^`]+)`/g, "$1")
-        .replace(/\*\*([^*]+)\*\*/g, "$1")
-        .replace(/\*([^*]+)\*/g, "$1")
-        .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
-        .trim();
-
-      const utterance = new SpeechSynthesisUtterance(spokenText);
-      currentUtterance = utterance;
-
-      const voices = window.speechSynthesis.getVoices();
-      const preferredVoice = voices.find(v => 
-        (v.name.includes("Daniel") || v.name.includes("Oliver") || v.name.includes("Google UK English Male") || v.name.includes("Arthur")) && v.lang.startsWith("en")
-      ) || voices.find(v => v.lang.startsWith("en"));
-
-      if (preferredVoice) {
-        utterance.voice = preferredVoice;
-      }
-
-      utterance.rate = 1.05;
-      utterance.pitch = 0.96;
-
-      utterance.onstart = () => {
-        setState("speaking");
-      };
-
-      utterance.onend = () => {
-        currentUtterance = null;
-        setState("standby");
-        if (onComplete) onComplete();
-      };
-
-      utterance.onerror = (e) => {
-        console.warn("TTS error:", e);
-        currentUtterance = null;
-        setState("standby");
-        if (onComplete) onComplete();
-      };
-
-      window.speechSynthesis.speak(utterance);
-    } catch (err) {
-      console.warn("Speech synthesis failed:", err);
       setState("speaking");
-      setTimeout(() => {
-        setState("standby");
-        if (onComplete) onComplete();
-      }, 3000);
+      const response = await fetch(`${BRIDGE_URL}/api/voice/speak`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text }),
+        signal: AbortSignal.timeout(300000),
+      });
+      if (!response.ok) throw new Error((await response.json()).detail || "Pocket TTS is unavailable");
+      const playback = await response.json();
+      if (!playback.played) throw new Error("Pocket TTS could not play through the system audio device.");
+      setState("standby");
+    } catch (err) {
+      console.error("Local Pocket TTS failed:", err);
+      if (transcriptionText) transcriptionText.textContent = `Speech output unavailable: ${err.message}`;
+      setState("standby");
+      if (onComplete) onComplete();
+    } finally {
+      activeSpeech--;
     }
   }
 
-  if (window.speechSynthesis) {
-    window.speechSynthesis.onvoiceschanged = () => {
-      window.speechSynthesis.getVoices();
-    };
+  function stopSpeech() {
+    fetch(`${BRIDGE_URL}/api/voice/stop`, { method: "POST" }).catch(() => {});
   }
 
-  // --- 5. Speech Recognition & Live Shimmer Transcription ---
-  const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+  // --- 5. Local Whisper microphone capture ---
 
   function updateMicUI() {
     if (!micBtn) return;
@@ -342,133 +300,77 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   }
 
-  if (SpeechRecognition) {
-    speechRecognition = new SpeechRecognition();
-    speechRecognition.continuous = false;
-    speechRecognition.interimResults = true;
-    speechRecognition.lang = "en-US";
-
-    speechRecognition.onstart = () => {
-      isListeningWithMic = true;
-      setState("listening");
-      updateMicUI();
-      if (transcriptionContainer) {
-        transcriptionContainer.style.display = "flex";
-      }
-      if (transcriptionText) {
-        transcriptionText.textContent = "Listening for speech command…";
-      }
-    };
-
-    speechRecognition.onresult = (event) => {
-      let interim = "";
-      let finalTranscript = "";
-
-      for (let i = event.resultIndex; i < event.results.length; ++i) {
-        if (event.results[i].isFinal) {
-          finalTranscript += event.results[i][0].transcript;
-        } else {
-          interim += event.results[i][0].transcript;
-        }
-      }
-
-      const activeText = (finalTranscript || interim).trim();
-      if (activeText && transcriptionText) {
-        transcriptionText.textContent = activeText;
-      }
-
-      // Once synthesized/finalized, auto-send directly to JARVIS
-      if (finalTranscript.trim()) {
-        const captured = finalTranscript.trim();
-        if (transcriptionText) {
-          transcriptionText.textContent = captured;
-        }
-        setTimeout(() => {
-          if (transcriptionContainer) {
-            transcriptionContainer.style.display = "none";
-          }
-          if (captured && !isProcessing) {
-            submitCommand(captured);
-          }
-        }, 380);
-      }
-    };
-
-    speechRecognition.onerror = (event) => {
-      console.warn("Speech recognition error:", event.error);
-      isListeningWithMic = false;
-      updateMicUI();
-      if (transcriptionText) {
-        transcriptionText.textContent = `Mic status: ${event.error || "idle"}`;
-      }
-      setTimeout(() => {
-        if (currentState === "listening") setState("standby");
-        if (transcriptionContainer) transcriptionContainer.style.display = "none";
-      }, 1800);
-    };
-
-    speechRecognition.onend = () => {
-      isListeningWithMic = false;
-      updateMicUI();
-      if (currentState === "listening" && !isProcessing) {
-        setState("standby");
-        if (transcriptionContainer) transcriptionContainer.style.display = "none";
-      }
-    };
-  }
-
   micBtn.addEventListener("click", () => {
     if (isProcessing) return;
-
-    if (currentUtterance && window.speechSynthesis) {
-      window.speechSynthesis.cancel();
+    stopSpeech();
+    if (isListeningWithMic && mediaRecorder) {
+      mediaRecorder.stop();
+      isListeningWithMic = false;
+      isProcessing = true;
+      sendBtn.disabled = true;
+      updateMicUI();
+      setState("thinking");
+      return;
     }
-
-    if (speechRecognition) {
-      if (isListeningWithMic) {
-        speechRecognition.stop();
+    if (!navigator.mediaDevices?.getUserMedia || !window.MediaRecorder) {
+      if (transcriptionContainer) transcriptionContainer.style.display = "flex";
+      if (transcriptionText) transcriptionText.textContent = "Microphone recording is unavailable in this WebView.";
+      return;
+    }
+    isProcessing = true;
+    sendBtn.disabled = true;
+    navigator.mediaDevices.getUserMedia({ audio: true }).then((stream) => {
+      isProcessing = false;
+      sendBtn.disabled = !commandInput.value.trim();
+      mediaStream = stream;
+      recordedChunks = [];
+      const mimeType = MediaRecorder.isTypeSupported("audio/webm;codecs=opus") ? "audio/webm;codecs=opus" : "";
+      mediaRecorder = new MediaRecorder(stream, mimeType ? { mimeType } : undefined);
+      mediaRecorder.ondataavailable = (event) => { if (event.data.size) recordedChunks.push(event.data); };
+      mediaRecorder.onstop = async () => {
         isListeningWithMic = false;
-        updateMicUI();
-        setState("standby");
-        if (transcriptionContainer) transcriptionContainer.style.display = "none";
-      } else {
+        stream.getTracks().forEach(track => track.stop());
+        mediaStream = null;
         try {
-          speechRecognition.start();
-        } catch (e) {
-          console.warn("Mic start exception:", e);
+          if (transcriptionText) transcriptionText.textContent = "Transcribing locally with Whisper…";
+          const clip = new Blob(recordedChunks, { type: mediaRecorder.mimeType || "audio/webm" });
+          const response = await fetch(`${BRIDGE_URL}/api/voice/transcribe`, {
+            method: "POST", headers: { "Content-Type": clip.type }, body: clip,
+            signal: AbortSignal.timeout(180000),
+          });
+          const result = await response.json();
+          if (!response.ok) throw new Error(result.detail || "Whisper transcription failed");
+          const transcript = (result.text || "").trim();
+          if (transcriptionText) transcriptionText.textContent = transcript || "No speech detected. Try again.";
+          isProcessing = false;
+          if (transcript) submitCommand(transcript);
+          else { sendBtn.disabled = !commandInput.value.trim(); setState("standby"); }
+        } catch (error) {
+          isProcessing = false;
+          sendBtn.disabled = !commandInput.value.trim();
+          if (transcriptionText) transcriptionText.textContent = `Whisper unavailable: ${error.message}`;
+          setState("standby");
         }
-      }
-    } else {
-      // Fallback / simulation mode when browser STT is unsupported
-      if (isListeningWithMic) {
-        isListeningWithMic = false;
-        updateMicUI();
-        setState("standby");
-        if (transcriptionContainer) transcriptionContainer.style.display = "none";
-      } else {
-        isListeningWithMic = true;
-        updateMicUI();
-        setState("listening");
-        if (transcriptionContainer) transcriptionContainer.style.display = "flex";
-        if (transcriptionText) transcriptionText.textContent = "Simulating voice input: \"Run system diagnostic status\"…";
-        setTimeout(() => {
-          if (isListeningWithMic) {
-            isListeningWithMic = false;
-            updateMicUI();
-            if (transcriptionContainer) transcriptionContainer.style.display = "none";
-            submitCommand("Run system diagnostic status");
-          }
-        }, 2200);
-      }
-    }
+      };
+      mediaRecorder.start();
+      isListeningWithMic = true;
+      updateMicUI();
+      setState("listening");
+      if (transcriptionContainer) transcriptionContainer.style.display = "flex";
+      if (transcriptionText) transcriptionText.textContent = "Listening… click the microphone again to send.";
+    }).catch((error) => {
+      isProcessing = false;
+      sendBtn.disabled = !commandInput.value.trim();
+      if (transcriptionContainer) transcriptionContainer.style.display = "flex";
+      if (transcriptionText) transcriptionText.textContent = `Microphone permission failed: ${error.message}`;
+      setState("standby");
+    });
   });
 
   if (speakerBtn) {
     speakerBtn.addEventListener("click", () => {
       speakerEnabled = !speakerEnabled;
-      if (!speakerEnabled && window.speechSynthesis) {
-        window.speechSynthesis.cancel();
-      }
+      if (!speakerEnabled) stopSpeech();
       updateSpeakerUI();
     });
   }
@@ -539,6 +441,10 @@ document.addEventListener("DOMContentLoaded", () => {
     return d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
   }
 
+  function escapeHtml(value) {
+    return String(value ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  }
+
   function renderMessages(messages) {
     chatScroll.innerHTML = "";
     if (!messages || messages.length === 0) {
@@ -583,7 +489,7 @@ document.addEventListener("DOMContentLoaded", () => {
         if (msg.tools && msg.tools.length > 0) {
           toolHtml = `
             <div style="display:flex; flex-wrap:wrap; gap:6px; margin-top:8px;">
-              ${msg.tools.map(t => `<span style="font-family:var(--font-mono); font-size:10px; background:rgba(34,211,238,0.12); color:var(--primary); padding:2px 8px; border-radius:4px; border:1px solid rgba(34,211,238,0.25);">TOOL: ${t.tool || "EXEC"} (${t.latency_ms || 1}ms)</span>`).join("")}
+              ${msg.tools.map(t => `<span style="font-family:var(--font-mono); font-size:10px; background:rgba(34,211,238,0.12); color:var(--primary); padding:2px 8px; border-radius:4px; border:1px solid rgba(34,211,238,0.25);">TOOL: ${escapeHtml(t.tool || "EXEC")} (${t.latency_ms || 1}ms)</span>`).join("")}
             </div>
           `;
         }
@@ -603,7 +509,7 @@ document.addEventListener("DOMContentLoaded", () => {
             <span>JARVIS</span>
           </div>
           <div class="agent-content">
-            <p>${msg.text || msg.content}</p>
+            <p>${escapeHtml(msg.text || msg.content)}</p>
             ${toolHtml}
           </div>
         `;
@@ -624,9 +530,7 @@ document.addEventListener("DOMContentLoaded", () => {
   // Clear Chat Button Handler
   if (clearChatBtn) {
     clearChatBtn.addEventListener("click", async () => {
-      if (currentUtterance && window.speechSynthesis) {
-        window.speechSynthesis.cancel();
-      }
+      stopSpeech();
       chatHistory = [];
       renderMessages([]);
       try {
@@ -670,27 +574,11 @@ document.addEventListener("DOMContentLoaded", () => {
     sendBtn.disabled = !commandInput.value.trim() || isProcessing;
   });
 
-  // Local deterministic fallback when backend bridge is disconnected
-  function generateFallbackResponse(query) {
-    const q = query.toLowerCase();
-    if (/status|diagnostics|health|bridge/.test(q)) {
-      return "Local bridge is currently offline. Start backend/bridge.py on port 8000 to enable real-time telemetry.";
-    } else if (/who are you|jarvis|identity/.test(q)) {
-      return "I am J.A.R.V.I.S., your autonomous localized intelligence agent. How may I assist you, sir?";
-    } else if (/calculate|math|\+|\-|\*|\//.test(q)) {
-      return `Offline arithmetic preview for "${query}". Reconnect the API bridge for verified tool execution.`;
-    } else {
-      return `Command received: "${query}". Offline fallback active — reconnect API bridge on port 8000 for agent processing.`;
-    }
-  }
-
   // --- 9. Interactive Command Submission & Execution ---
   async function submitCommand(query) {
     if (!query || isProcessing) return;
 
-    if (currentUtterance && window.speechSynthesis) {
-      window.speechSynthesis.cancel();
-    }
+    stopSpeech();
 
     // Append User Message with timestamp
     const nowIso = new Date().toISOString();
@@ -717,7 +605,7 @@ document.addEventListener("DOMContentLoaded", () => {
         <span>JARVIS <span>• PROCESSING</span></span>
       </div>
       <div class="agent-content" style="padding-top: 6px; color: var(--muted-foreground); font-size: 13px;">
-        Executing agent reasoning turn…
+        Generating a response locally…
       </div>
     `;
     chatScroll.appendChild(thinkingIndicator);
@@ -727,34 +615,52 @@ document.addEventListener("DOMContentLoaded", () => {
     let toolsUsed = [];
 
     // Real execution via Backend Bridge
+    if (!bridgeConnected) await checkBridgeStatus();
     if (bridgeConnected) {
+      const modelStartedAt = performance.now();
+      let modelState = lastDiagnostics?.router?.ollama_state || "ready";
+      while (["starting", "loading", "downloading"].includes(modelState) && performance.now() - modelStartedAt < 600000) {
+        const progress = thinkingIndicator.querySelector(".agent-content");
+        if (progress) progress.textContent = `Starting local ${lastDiagnostics?.router?.model || "Qwen"} model…`;
+        await new Promise(resolve => setTimeout(resolve, 1000));
+        await checkBridgeStatus();
+        modelState = lastDiagnostics?.router?.ollama_state || "error";
+        if (!bridgeConnected) break;
+      }
+      if (!bridgeConnected) {
+        responseText = "JARVIS lost its connection to the local backend while the model was starting.";
+      } else if (modelState !== "ready") {
+        responseText = `JARVIS could not start its local Qwen model: ${lastDiagnostics?.router?.ollama_error || modelState}.`;
+      } else {
       const tReq = performance.now();
       try {
         const resp = await fetch(`${BRIDGE_URL}/api/chat`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ message: query, conversation_id: "deck_session" }),
-          signal: AbortSignal.timeout(25000),
+          signal: AbortSignal.timeout(300000),
         });
 
         if (resp.ok) {
           const result = await resp.json();
           responseText = result.response || "Task completed.";
           toolsUsed = result.tools_used || [];
+          window.dispatchEvent(new CustomEvent("jarvis:tools", { detail: toolsUsed }));
           const measuredMs = result.latency_ms || Math.round(performance.now() - tReq);
           latestMeasuredLatency = Math.round(measuredMs);
           if (telemetryLatency) telemetryLatency.textContent = `${latestMeasuredLatency}ms`;
         } else {
-          responseText = generateFallbackResponse(query);
+          const errorBody = await resp.json().catch(() => ({}));
+          responseText = `JARVIS could not answer: ${errorBody.detail || `backend returned ${resp.status}`}`;
         }
       } catch (err) {
         console.warn("Backend bridge request timed out or failed:", err);
         bridgeConnected = false;
-        responseText = generateFallbackResponse(query);
+        responseText = `JARVIS could not reach its local model: ${err.message}`;
+      }
       }
     } else {
-      await new Promise(r => setTimeout(r, 600));
-      responseText = generateFallbackResponse(query);
+      responseText = "JARVIS backend is offline. Restart the desktop app and check its local service status.";
     }
 
     // Remove thinking indicator
@@ -826,7 +732,7 @@ document.addEventListener("DOMContentLoaded", () => {
           if (toolsUsed && toolsUsed.length > 0 && toolBadgesSlot) {
             toolBadgesSlot.innerHTML = `
               <div style="display:flex; flex-wrap:wrap; gap:6px; margin-top:8px;">
-                ${toolsUsed.map(t => `<span style="font-family:var(--font-mono); font-size:10px; background:rgba(34,211,238,0.12); color:var(--primary); padding:2px 8px; border-radius:4px; border:1px solid rgba(34,211,238,0.25);">TOOL: ${t.tool || "EXEC"} (${t.latency_ms || 1}ms)</span>`).join("")}
+                ${toolsUsed.map(t => `<span style="font-family:var(--font-mono); font-size:10px; background:rgba(34,211,238,0.12); color:var(--primary); padding:2px 8px; border-radius:4px; border:1px solid rgba(34,211,238,0.25);">TOOL: ${escapeHtml(t.tool || "EXEC")} (${t.latency_ms || 1}ms)</span>`).join("")}
               </div>
             `;
           }
@@ -845,6 +751,22 @@ document.addEventListener("DOMContentLoaded", () => {
       }, 26);
     });
   }
+
+  // Hooks used by the HUD layer in jarvis.js
+  window.JarvisCore = {
+    bridgeUrl: BRIDGE_URL,
+    submit: submitCommand,
+    speak: speakResponse,
+    stopSpeech,
+    setState,
+    isBusy: () => isProcessing || activeSpeech > 0 || isListeningWithMic,
+    isConnected: () => bridgeConnected,
+    say(text) {
+      chatHistory.push({ role: "agent", text, created_at: new Date().toISOString() });
+      renderMessages(chatHistory);
+      return speakResponse(text);
+    },
+  };
 
   composerForm.addEventListener("submit", (e) => {
     e.preventDefault();

@@ -6,11 +6,13 @@ persistent conversation history, and diagnostic status.
 from __future__ import annotations
 
 import asyncio
+import io
 import os
 import logging
 import platform
 import re
 import resource
+import shutil
 import subprocess
 from contextlib import asynccontextmanager
 import signal
@@ -20,7 +22,9 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from fastapi import FastAPI, HTTPException
+from fastapi import Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 # Ensure backend root is in sys.path
@@ -31,7 +35,13 @@ if str(backend_dir) not in sys.path:
 from config.settings import settings
 from agent.ollama_client import OllamaClient
 from agent.runtime import AgentRuntime, create_agent_runtime
-from agent.tool_registry import create_default_registry, safe_calculate
+from agent.tool_registry import create_default_registry
+from agent.persona import build_greeting, build_system_prompt
+from scheduler.reminder_scheduler import ReminderScheduler
+from scheduler.notifications import DefaultNotificationChannel
+from storage.memory import default_memory_store
+from tools.jarvis_tools import load_protocols, register_jarvis_tools
+from tools.system import get_system_status
 from storage import (
     default_conversation_storage,
     default_task_storage,
@@ -47,6 +57,82 @@ _latest_chat_latency_ms: Optional[float] = None
 _tts_engine: Optional[Any] = None
 _is_shutting_down: bool = False
 _shutdown_lock: asyncio.Lock = asyncio.Lock()
+_ollama_state = "starting"
+_ollama_error: Optional[str] = None
+_stt_engine: Optional[Any] = None
+_stt_load_lock: asyncio.Lock = asyncio.Lock()
+_tts_load_lock: asyncio.Lock = asyncio.Lock()
+
+
+def _find_ollama() -> Optional[str]:
+    configured = os.environ.get("OLLAMA_BIN")
+    candidates = [configured] if configured else []
+    candidates += ["/opt/homebrew/bin/ollama", "/usr/local/bin/ollama",
+                  "/Applications/Ollama.app/Contents/Resources/ollama"]
+    for candidate in candidates:
+        if candidate and Path(candidate).is_file():
+            return candidate
+    return shutil.which("ollama")
+
+
+async def _prepare_ollama() -> None:
+    """Verify the configured model, download it if needed, and warm it without reasoning."""
+    global _ollama_state, _ollama_error
+    try:
+        client = OllamaClient(base_url=settings.ollama_base_url, default_model=settings.llm_model)
+        for _ in range(60):
+            if await client.is_available():
+                break
+            await asyncio.sleep(0.5)
+        else:
+            raise RuntimeError(f"Ollama is not responding at {settings.ollama_base_url}")
+
+        tags = await (await client.get_client()).get(f"{settings.ollama_base_url}/api/tags", timeout=5)
+        tags.raise_for_status()
+        names = [item.get("name", "") for item in tags.json().get("models", [])]
+        if settings.llm_model not in names:
+            ollama_bin = _find_ollama()
+            if not ollama_bin:
+                raise RuntimeError(f"Model {settings.llm_model} is missing and the Ollama CLI was not found")
+            _ollama_state = "downloading"
+            result = await asyncio.to_thread(
+                subprocess.run, [ollama_bin, "pull", settings.llm_model],
+                capture_output=True, text=True, timeout=1800,
+            )
+            if result.returncode:
+                raise RuntimeError((result.stderr or result.stdout or "ollama pull failed")[-1200:])
+
+        _ollama_state = "loading"
+        response = await (await client.get_client()).post(
+            f"{settings.ollama_base_url}/api/chat",
+            json={"model": settings.llm_model,
+                  "messages": [{"role": "user", "content": "Reply with ready."}],
+                  "think": False, "stream": False, "keep_alive": "30m",
+                  "options": {"num_ctx": settings.deck_num_ctx, "num_predict": 8}},
+            timeout=180,
+        )
+        response.raise_for_status()
+        await client.close()
+        _ollama_state = "ready"
+        _ollama_error = None
+        logger.info("Ollama model %s is ready (thinking disabled)", settings.llm_model)
+    except Exception as exc:
+        _ollama_state = "error"
+        _ollama_error = str(exc)
+        logger.exception("Ollama model startup failed")
+
+
+# Reminders that have come due and are waiting for the UI to announce them.
+_pending_alerts: List[Dict[str, str]] = []
+
+
+class _DeckNotificationChannel(DefaultNotificationChannel):
+    """Show the usual macOS banner and also queue the reminder to be spoken."""
+
+    def deliver(self, reminder):
+        _pending_alerts.append({"id": reminder.id, "text": reminder.text})
+        del _pending_alerts[:-20]
+        return super().deliver(reminder)
 
 
 async def perform_graceful_shutdown() -> Dict[str, Any]:
@@ -107,9 +193,16 @@ async def perform_graceful_shutdown() -> Dict[str, Any]:
 async def lifespan(app: FastAPI):
     """FastAPI lifespan context manager for startup and graceful shutdown."""
     logger.info("JARVIS API Bridge initialized and listening.")
+    model_task = asyncio.create_task(_prepare_ollama())
+    scheduler = ReminderScheduler(channel=_DeckNotificationChannel())
+    scheduler.start()
     try:
         yield
     finally:
+        await scheduler.stop()
+        if not model_task.done():
+            model_task.cancel()
+            await asyncio.gather(model_task, return_exceptions=True)
         await perform_graceful_shutdown()
 
 
@@ -120,14 +213,54 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-# Enable CORS for local frontend dev servers
+# Only the desktop app and local development pages may call the bridge. JARVIS can
+# control this Mac, so an arbitrary website open in a browser must not reach it.
+_ALLOWED_ORIGIN = r"^(tauri://localhost|https?://(tauri\.localhost|localhost|127\.0\.0\.1)(:\d+)?)$"
+
+
+@app.middleware("http")
+async def reject_foreign_origins(request: Request, call_next):
+    origin = request.headers.get("origin")
+    if origin and not re.match(_ALLOWED_ORIGIN, origin):
+        return JSONResponse({"detail": "Origin not allowed."}, status_code=403)
+    return await call_next(request)
+
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
+    allow_origin_regex=_ALLOWED_ORIGIN,
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.get("/api/vitals")
+async def get_vitals():
+    return await asyncio.to_thread(get_system_status)
+
+
+@app.get("/api/briefing")
+async def get_briefing():
+    """Spoken boot greeting plus the protocols the UI can offer."""
+    status = await asyncio.to_thread(get_system_status)
+    try:
+        count = len(default_reminder_storage.list_reminders(status="pending"))
+    except Exception:
+        logger.warning("Could not read reminders for the greeting", exc_info=True)
+        count = 0
+    return {
+        "greeting": build_greeting(status, count),
+        "title": settings.user_title,
+        "protocols": sorted(load_protocols()),
+        "memory_count": len(default_memory_store.all()),
+    }
+
+
+@app.post("/api/alerts/drain")
+async def drain_alerts():
+    alerts = list(_pending_alerts)
+    _pending_alerts.clear()
+    return alerts
 
 
 def get_memory_telemetry() -> Dict[str, Any]:
@@ -185,11 +318,78 @@ def get_memory_telemetry() -> Dict[str, Any]:
 def get_voice_engine_state() -> str:
     """Return genuine initialization and readiness state of the voice engine."""
     global _tts_engine
-    if _tts_engine is None:
-        return "UNAVAILABLE"
-    if getattr(_tts_engine, "_model", None) is not None:
-        return "READY"
-    return "INITIALIZING"
+    stt_ready = _stt_engine is not None and getattr(_stt_engine, "_model", None) is not None
+    tts_ready = _tts_engine is not None and getattr(_tts_engine, "_model", None) is not None
+    if stt_ready and tts_ready:
+        return "STT + TTS READY"
+    if stt_ready or tts_ready:
+        return f"{'STT' if stt_ready else 'TTS'} READY / {'TTS' if stt_ready else 'STT'} ON DEMAND"
+    return "STT + TTS ON DEMAND"
+
+
+class SpeakRequest(BaseModel):
+    text: str = Field(..., min_length=1, max_length=4000)
+
+
+@app.post("/api/voice/transcribe")
+async def transcribe_voice(request: Request):
+    """Decode a browser-recorded audio clip and transcribe it with local Whisper."""
+    global _stt_engine
+    body = await request.body()
+    if not body or len(body) > 25 * 1024 * 1024:
+        raise HTTPException(status_code=400, detail="Audio is empty or exceeds the 25 MB limit.")
+    try:
+        import av
+        container = av.open(io.BytesIO(body))
+        resampler = av.AudioResampler(format="fltp", layout="mono", rate=settings.stt_sample_rate)
+        chunks = []
+        for frame in container.decode(audio=0):
+            for converted in resampler.resample(frame):
+                chunks.append(converted.to_ndarray().reshape(-1))
+        container.close()
+        if not chunks:
+            raise ValueError("No audio samples were found in the recording.")
+        samples = __import__("numpy").concatenate(chunks).astype("float32")
+        async with _stt_load_lock:
+            if _stt_engine is None:
+                from voice.stt import SpeechToTextEngine
+                _stt_engine = SpeechToTextEngine()
+            result = await asyncio.to_thread(_stt_engine.transcribe_audio, samples, settings.stt_sample_rate)
+        if result.error:
+            raise RuntimeError(result.error)
+        return {"text": result.text, "duration_sec": result.audio_duration_sec,
+                "latency_ms": round(result.latency_sec * 1000, 1), "is_empty": result.is_empty}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("Local speech transcription failed")
+        raise HTTPException(status_code=500, detail=f"Local Whisper transcription failed: {exc}") from exc
+
+
+@app.post("/api/voice/speak")
+async def speak_voice(request: SpeakRequest):
+    """Synthesize and play speech with local Pocket TTS on the desktop."""
+    global _tts_engine
+    try:
+        async with _tts_load_lock:
+            if _tts_engine is None:
+                from voice.tts import TextToSpeechEngine
+                _tts_engine = TextToSpeechEngine()
+            result = await asyncio.to_thread(_tts_engine.speak, request.text)
+        if result.error:
+            raise RuntimeError(result.error)
+        return {"played": result.played, "latency_ms": round(result.latency_sec * 1000, 1),
+                "duration_sec": result.audio_duration_sec}
+    except Exception as exc:
+        logger.exception("Local Pocket TTS synthesis failed")
+        raise HTTPException(status_code=500, detail=f"Local Pocket TTS failed: {exc}") from exc
+
+
+@app.post("/api/voice/stop")
+async def stop_voice():
+    if _tts_engine is not None:
+        await asyncio.to_thread(_tts_engine.stop_playback)
+    return {"stopped": True}
 
 
 class ChatRequest(BaseModel):
@@ -227,13 +427,15 @@ async def get_diagnostics():
     return {
         "bridge": {
             "status": "READY",
-            "port": 8000,
+            "port": 8765,
             "uptime_seconds": uptime_sec,
         },
         "router": {
             "provider": "Ollama",
             "model": settings.llm_model,
             "ollama_online": ollama_ready,
+            "ollama_state": _ollama_state,
+            "ollama_error": _ollama_error,
             "display": f"OLLAMA / {settings.llm_model.upper()}",
         },
         "voice_engine": {
@@ -295,6 +497,8 @@ async def get_status():
         "llm_provider": "Ollama",
         "router_display": f"OLLAMA / {settings.llm_model.upper()}",
         "ollama_online": ollama_ready,
+        "ollama_state": _ollama_state,
+        "ollama_error": _ollama_error,
         "database": {
             "name": settings.database_path.name,
             "size_kb": round(db_size_kb, 1),
@@ -307,9 +511,9 @@ async def get_status():
         "memory": mem,
         "bridge": {
             "status": "READY",
-            "port": 8000,
+            "port": 8765,
         },
-        "bridge_port": 8000,
+        "bridge_port": 8765,
     }
 
 
@@ -318,6 +522,10 @@ async def get_history(conversation_id: str = "deck_session", limit: int = 50):
     """Retrieve genuine persisted conversation messages from SQLite."""
     try:
         msgs = default_conversation_storage.get_messages(conversation_id=conversation_id, limit=limit)
+        shown = [m for m in msgs if m.role in ("user", "assistant") and m.content and m.content.strip()]
+        # An assistant line followed by another was a note made before a tool call.
+        shown = [m for m, following in zip(shown, shown[1:] + [None])
+                 if not (m.role == "assistant" and following and following.role == "assistant")]
         return [
             {
                 "id": m.id,
@@ -325,8 +533,7 @@ async def get_history(conversation_id: str = "deck_session", limit: int = 50):
                 "content": m.content,
                 "created_at": m.created_at,
             }
-            for m in msgs
-            if m.role in ("user", "assistant") and m.content and m.content.strip()
+            for m in shown
         ]
     except Exception:
         return []
@@ -344,6 +551,10 @@ async def clear_history(conversation_id: str = "deck_session"):
         return {"status": "error", "message": str(e)}
 
 
+# Exception text can hold paths or credentials, so it goes to the log only.
+_AGENT_FAILURE = "The local model could not complete that request. See the backend log for details."
+
+
 @app.post("/api/chat", response_model=ChatResponse)
 async def process_chat(request: ChatRequest):
     """Process a user message through the AgentRuntime or fast local tools."""
@@ -358,84 +569,47 @@ async def process_chat(request: ChatRequest):
     used_model = settings.llm_model
 
     try:
+        if _ollama_state != "ready":
+            raise HTTPException(status_code=503, detail=f"Qwen is {_ollama_state}. {_ollama_error or 'Please wait for local model startup to finish.'}")
         # Check if Ollama is available
-        client = OllamaClient(base_url=settings.ollama_base_url, default_model=settings.llm_model)
+        client = OllamaClient(base_url=settings.ollama_base_url, default_model=settings.llm_model,
+                              default_num_ctx=settings.deck_num_ctx, timeout=90.0)
         ollama_online = await client.is_available()
 
-        if ollama_online:
-            try:
-                registry = create_default_registry()
-                runtime = create_agent_runtime(client=client, registry=registry, max_rounds=5)
-                result = await runtime.run(msg, conversation_id=conv_id)
-                await client.close()
-
-                response_text = result.final_response
-                if not response_text:
-                    if result.status == "waiting_for_approval":
-                        response_text = "A consequential action requires your approval. Please confirm or deny."
-                    elif result.error_message:
-                        response_text = "Agent encountered an execution issue while processing your request."
-                    else:
-                        response_text = "Request processed."
-
-                if result.tool_records:
-                    for rec in result.tool_records:
-                        tools_used.append({
-                            "tool": rec.tool_name,
-                            "args": rec.arguments,
-                            "latency_ms": round(rec.duration_sec * 1000.0, 1),
-                        })
-            except Exception as exc:
-                await client.close()
-                logger.error("Agent execution failure: %s", exc, exc_info=True)
-                response_text = "Agent encountered an execution issue while processing your request."
-        else:
+        if not ollama_online:
             await client.close()
-            used_model = "LOCAL-FAST"
+            raise HTTPException(status_code=503, detail=f"Ollama model is not ready ({_ollama_state}). {_ollama_error or 'Please wait for startup to finish.'}")
 
-            # Deterministic local fallback engine
-            lower_msg = msg.lower()
-            if "calculate" in lower_msg or any(op in msg for op in ["+", "-", "*", "/"]):
-                # Extract expression
-                expr = msg.replace("calculate", "").replace("what is", "").replace("?", "").strip()
-                try:
-                    val = safe_calculate(expr)
-                    response_text = f"Calculated: {expr} = {val}"
-                    tools_used.append({"tool": "calculate", "args": {"expression": expr}, "latency_ms": 1.2})
-                except Exception:
-                    response_text = f"Processed command: \"{msg}\". System operational."
-            elif "status" in lower_msg or "diagnostics" in lower_msg or "health" in lower_msg:
-                response_text = (
-                    f"JARVIS systems nominal. Platform: {platform.system()} ({platform.machine()}). "
-                    f"Database active at {settings.database_path.name}. API bridge operational."
-                )
-            elif "reminder" in lower_msg:
-                reminders = default_reminder_storage.list_reminders()
-                if reminders:
-                    titles = ", ".join(f"'{r.reminder_text}'" for r in reminders[:3])
-                    response_text = f"You have {len(reminders)} active reminders: {titles}."
+        try:
+            registry = register_jarvis_tools(create_default_registry())
+            facts = [f["fact"] for f in default_memory_store.all()]
+            runtime = create_agent_runtime(
+                client=client, registry=registry, max_rounds=8,
+                system_prompt=build_system_prompt(facts),
+            )
+            result = await runtime.run(msg, conversation_id=conv_id)
+            # Never read leaked model reasoning aloud.
+            response_text = result.final_response.split("</think>")[-1].strip()
+            if not response_text:
+                if result.status == "waiting_for_approval":
+                    response_text = "A consequential action requires your approval. Please confirm or deny."
+                elif result.error_message:
+                    logger.error("Agent run failed: %s", result.error_message)
+                    raise HTTPException(status_code=502, detail=_AGENT_FAILURE)
                 else:
-                    response_text = "No pending reminders found in database."
-            elif "task" in lower_msg:
-                tasks = default_task_storage.list_tasks(limit=5)
-                response_text = f"Currently tracking {len(tasks)} tasks in the SQLite ledger."
-            else:
-                response_text = f"Command received: \"{msg}\". All localized diagnostic systems reporting nominal."
-
-            # Persist conversation turn
-            try:
-                default_conversation_storage.append_message(
-                    conversation_id=conv_id,
-                    role="user",
-                    content=msg,
-                )
-                default_conversation_storage.append_message(
-                    conversation_id=conv_id,
-                    role="assistant",
-                    content=response_text,
-                )
-            except Exception:
-                pass
+                    response_text = "Request processed."
+            for rec in result.tool_records:
+                payload = rec.result.get("result") if isinstance(rec.result.get("result"), dict) else rec.result
+                ok = bool(rec.result.get("success")) and payload.get("success", True) is not False
+                tools_used.append({"tool": rec.tool_name, "args": rec.arguments, "ok": ok,
+                                   "latency_ms": round(rec.duration_sec * 1000.0, 1)})
+        except HTTPException:
+            raise
+        except Exception as exc:
+            logger.error("Agent execution failure: %s", exc, exc_info=True)
+            raise HTTPException(status_code=502, detail=_AGENT_FAILURE) from exc
+        finally:
+            await client.close()
 
         elapsed_ms = (time.perf_counter() - start_time) * 1000.0
         _latest_chat_latency_ms = round(elapsed_ms, 1)
@@ -506,5 +680,5 @@ async def shutdown_endpoint():
 
 if __name__ == "__main__":
     import uvicorn
-    print("Starting JARVIS API Bridge on http://127.0.0.1:8000 ...")
-    uvicorn.run(app, host="127.0.0.1", port=8000, log_level="info")
+    print("Starting JARVIS API Bridge on http://127.0.0.1:8765 ...")
+    uvicorn.run(app, host="127.0.0.1", port=8765, log_level="info")

@@ -892,7 +892,7 @@ def main() -> int:
         "--bridge",
         "--server",
         action="store_true",
-        help="Run the FastAPI REST bridge server for the frontend Command Deck on port 8000.",
+        help="Run the FastAPI REST bridge server for the frontend Command Deck on port 8765.",
     )
     parser.add_argument(
         "--desktop",
@@ -1030,7 +1030,7 @@ def main() -> int:
     elif args.bridge:
         import uvicorn
         from bridge import app
-        uvicorn.run(app, host="127.0.0.1", port=8000)
+        uvicorn.run(app, host="127.0.0.1", port=8765)
         return 0
     else:
         return print_health_report()

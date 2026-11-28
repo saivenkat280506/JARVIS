@@ -54,7 +54,7 @@ class DesktopLifecycleManager:
         lock_dir: Optional[Path] = None,
         log_dir: Optional[Path] = None,
         backend_host: str = "127.0.0.1",
-        backend_port: int = 8000,
+        backend_port: int = 8765,
         grace_period_sec: float = 3.0,
         readiness_timeout_sec: float = 15.0,
         http_client: Optional[Callable[[str], Any]] = None,
@@ -206,7 +206,7 @@ class DesktopLifecycleManager:
         if self.is_port_in_use(host, port):
             raise PortConflictError(
                 f"Port {port} on {host} is already in use by an existing process. "
-                "JARVIS Bridge cannot bind to port 8000. Please resolve the port conflict."
+                "JARVIS Bridge cannot bind to port 8765. Please resolve the port conflict."
             )
 
     # --------------------------------------------------------------------------
@@ -593,7 +593,7 @@ def main() -> int:
     try:
         res = mgr.startup()
         print(f"JARVIS Desktop services started successfully (PID: {res.get('backend_pid')}).")
-        print("Backend running at http://127.0.0.1:8000. Press Ctrl+C to stop.")
+        print("Backend running at http://127.0.0.1:8765. Press Ctrl+C to stop.")
         while mgr.is_running:
             time.sleep(1.0)
     except KeyboardInterrupt:

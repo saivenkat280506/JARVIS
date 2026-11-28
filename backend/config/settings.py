@@ -81,7 +81,7 @@ class Settings(BaseSettings):
         description="Loopback URL for Ollama local inference daemon",
     )
     llm_model: str = Field(
-        default="qwen3:4b",
+        default="qwen3.5:4b",
         alias="LLM_MODEL",
         description="Primary local conversational LLM",
     )
@@ -99,6 +99,16 @@ class Settings(BaseSettings):
         default=1024,
         alias="LLM_NUM_PREDICT",
         description="Bounded token generation cap per turn",
+    )
+    deck_num_ctx: int = Field(
+        default=8192,
+        alias="DECK_NUM_CTX",
+        description="Context window for the desktop deck, which carries more tools and memory",
+    )
+    user_title: str = Field(
+        default="sir",
+        alias="JARVIS_TITLE",
+        description="How JARVIS addresses you, e.g. sir, ma'am, boss",
     )
     vision_model: str = Field(
         default="qwen3.5:4b",

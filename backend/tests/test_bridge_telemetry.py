@@ -7,8 +7,17 @@ from config.settings import settings
 
 
 @pytest.fixture
-def client():
+def client(monkeypatch):
+    monkeypatch.setattr("bridge._ollama_state", "ready")
     return TestClient(app)
+
+
+VOICE_STATES = (
+    "STT + TTS READY",
+    "STT READY / TTS ON DEMAND",
+    "TTS READY / STT ON DEMAND",
+    "STT + TTS ON DEMAND",
+)
 
 
 def test_memory_telemetry_measurements():
@@ -26,12 +35,11 @@ def test_memory_telemetry_measurements():
     assert mem["display"] != "2.1 GB / 8.0 GB"  # Ensure old fake metric is never emitted
 
 
-def test_voice_engine_state():
-    """Verify voice engine reports UNAVAILABLE when not initialized rather than fake READY."""
-    state = get_voice_engine_state()
-    assert state in ("UNAVAILABLE", "INITIALIZING", "READY")
-    # By default in bridge without initialized TTS, it should be UNAVAILABLE
-    assert state == "UNAVAILABLE"
+def test_voice_engine_state(monkeypatch):
+    """Engines that have not loaded a model are reported as on demand, never ready."""
+    monkeypatch.setattr("bridge._stt_engine", None)
+    monkeypatch.setattr("bridge._tts_engine", None)
+    assert get_voice_engine_state() == "STT + TTS ON DEMAND"
 
 
 def test_diagnostics_endpoint(client):
@@ -42,7 +50,7 @@ def test_diagnostics_endpoint(client):
 
     # Bridge health & readiness
     assert data["bridge"]["status"] == "READY"
-    assert data["bridge"]["port"] == 8000
+    assert data["bridge"]["port"] == 8765
     assert data["bridge"]["uptime_seconds"] >= 0
 
     # Model and Provider
@@ -51,7 +59,7 @@ def test_diagnostics_endpoint(client):
     assert settings.llm_model.upper() in data["router"]["display"]
 
     # Voice Engine State
-    assert data["voice_engine"]["state"] in ("UNAVAILABLE", "INITIALIZING", "READY")
+    assert data["voice_engine"]["state"] in VOICE_STATES
 
     # Latency: before any chat, latency should have display N/A or a real float
     assert "latency" in data
@@ -77,8 +85,20 @@ def test_status_endpoint_no_private_paths(client):
     assert db_info["name"] == settings.database_path.name
 
 
-def test_chat_and_latency_measurement(client):
+def test_chat_and_latency_measurement(client, monkeypatch):
     """Verify /api/chat measures real latency and stores genuine conversation history."""
+
+    class FakeModel:
+        async def is_available(self):
+            return True
+
+        async def chat(self, **kwargs):
+            return {"message": {"role": "assistant", "content": "25 times 4 is 100."}}
+
+        async def close(self):
+            pass
+
+    monkeypatch.setattr("bridge.OllamaClient", lambda **kwargs: FakeModel())
     conv_id = "test_telemetry_session"
     req_payload = {
         "message": "calculate 25 * 4",

@@ -46,7 +46,7 @@ def test_asset_catalog_and_health_reporting():
 
 def test_ollama_safe_defaults():
     assert settings.ollama_base_url.startswith("http://127.0.0.1") or settings.ollama_base_url.startswith("http://localhost")
-    assert settings.llm_model == "qwen3:4b"
+    assert settings.llm_model == "qwen3.5:4b"
     assert settings.llm_num_ctx == 2048
     assert settings.vision_model == "qwen3.5:4b"
 

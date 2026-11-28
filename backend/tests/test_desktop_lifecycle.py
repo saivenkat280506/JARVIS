@@ -406,7 +406,7 @@ def test_production_frontend_assets_validity():
     assert "workspace-grid" in html_content
 
     js_content = app_js.read_text(encoding="utf-8")
-    assert "http://127.0.0.1:8000" in js_content
+    assert "http://127.0.0.1:8765" in js_content
 
 
 # ------------------------------------------------------------------------------

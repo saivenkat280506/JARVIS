@@ -253,7 +253,7 @@ async function capture() {
               <span>JARVIS <span>• STREAMING RESPONSE</span></span>
             </div>
             <div class="agent-content">
-              <p>Diagnostics sequence complete, sir. All neural routing channels and localized subroutines are performing within nominal parameters. System telemetry is actively synchronized with the FastAPI bridge on port 8000.<span class="streaming-cursor"></span></p>
+              <p>Diagnostics sequence complete, sir. All neural routing channels and localized subroutines are performing within nominal parameters. System telemetry is actively synchronized with the FastAPI bridge on port 8765.<span class="streaming-cursor"></span></p>
             </div>
           </div>
           <div class="message-timestamp agent-timestamp">1:48 PM</div>
