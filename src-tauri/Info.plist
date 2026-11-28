@@ -4,5 +4,9 @@
 <dict>
   <key>NSMicrophoneUsageDescription</key>
   <string>JARVIS uses your microphone to transcribe voice commands locally on this Mac.</string>
+  <key>NSCameraUsageDescription</key>
+  <string>JARVIS takes a single snapshot only when you ask it to look, and analyses it on this Mac.</string>
+  <key>NSAppleEventsUsageDescription</key>
+  <string>JARVIS controls apps such as Notes and Spotify only when you ask it to.</string>
 </dict>
 </plist>

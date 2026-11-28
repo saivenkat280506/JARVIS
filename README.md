@@ -85,9 +85,40 @@ must be allowed for JARVIS in macOS Privacy & Security settings.
 
 ### Talking to JARVIS
 
-- Click **HEY JARVIS** (or press Cmd+J), then say "Jarvis, give me a status report".
-  While on, the microphone listens continuously; speech is transcribed locally and
-  ignored unless it contains "Jarvis". Esc stops him speaking.
+- **Voice screen** opens at launch: a live orb, captions and source links. Close it
+  with Esc to reach the console. It listens (LISTENING), stands by after 10 quiet
+  seconds (HEARING) and wakes as soon as you speak.
+- **Interrupt** by talking over him, saying "stop", pressing Space or the button.
+  He pauses when he hears you and carries on if it was only his own voice. Turn
+  VOICE INTERRUPT off if he keeps pausing on loud speakers.
+- Any speech counts as a command in **OPEN MIC**; choose **NAME REQUIRED** in a
+  noisy room (automatic while music plays). Cmd+J turns the microphone off.
+- **Live answers:** "Who won the match?", "Latest news about space", "Weather in
+  Delhi". Chain steps: "Open Calculator and tell me the weather in Delhi".
+- **Computer control:** open, quit and list apps, volume, music, dark mode, Notes,
+  typing into an app (never presses Return), finding files, locking the screen.
+  macOS asks for Automation or Accessibility permission the first time.
+- **Vision:** "What's on my screen?" or "Look at me, what am I holding?" Needs the
+  Screen Recording / Camera permission. Images stay on this Mac.
+- **Names heard wrongly?** Put them one per line in `vocabulary.txt` in the data
+  directory. For more accurate (slower) recognition set `STT_MODEL_NAME=small.en`.
+
+### How a request is handled
+
+| Kind | Path | Model use |
+|---|---|---|
+| Simple command | Run directly | None |
+| Weather / headlines | Open-Meteo / Google News | None |
+| Facts that change | Search, read pages, summarise | One call, **no tools** |
+| Conversation | Streamed reply | One call |
+| Other actions | Tool-using agent with approvals | Several calls |
+| Unclear or multi-part | Broken into steps first | One extra call |
+
+Searches, weather and news requests leave your Mac (DuckDuckGo, Bing as backup,
+Wikipedia, Google News, Open-Meteo and the pages read). No account or key is used.
+Speech, the language model and vision stay local. Small models can still mix up
+details, so check the source links for anything that matters.
+
 - "Remember that ..." / "What do you remember?" / "Forget ..." uses long-term memory.
 - "Open Spotify", "Set the volume to 30", "Remind me to stretch in 20 minutes"
   (reminders are announced aloud while the app is open).

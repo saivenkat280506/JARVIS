@@ -116,7 +116,8 @@ fn acquire_single_instance_lock() -> bool {
     unsafe {
         let fd = libc::open(
             c_path.as_ptr(),
-            libc::O_CREAT | libc::O_RDWR,
+            // Not inherited by child processes: a left-over Ollama must not keep the lock.
+            libc::O_CREAT | libc::O_RDWR | libc::O_CLOEXEC,
             0o644,
         );
         if fd < 0 {
@@ -305,6 +306,8 @@ fn spawn_backend_service() -> Result<u32, String> {
         .arg("--bridge")
         .current_dir(&backend_dir)
         .env("PYTHONUNBUFFERED", "1")
+        // Lets the backend exit on its own if this app disappears without cleanup.
+        .env("JARVIS_PARENT_PID", std::process::id().to_string())
         .env("JARVIS_DATA_DIR", get_app_data_dir().join("data"))
         .stdout(log_file)
         .stderr(log_file_err)

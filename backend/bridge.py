@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import io
+import json
 import os
 import logging
 import platform
@@ -17,14 +18,16 @@ import subprocess
 from contextlib import asynccontextmanager
 import signal
 import sys
+import threading
 import time
+import queue
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from fastapi import FastAPI, HTTPException
 from fastapi import Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 # Ensure backend root is in sys.path
@@ -36,12 +39,15 @@ from config.settings import settings
 from agent.ollama_client import OllamaClient
 from agent.runtime import AgentRuntime, create_agent_runtime
 from agent.tool_registry import create_default_registry
+from agent.brain import Brain
 from agent.persona import build_greeting, build_system_prompt
+from security.approval import default_approval_manager
 from scheduler.reminder_scheduler import ReminderScheduler
 from scheduler.notifications import DefaultNotificationChannel
 from storage.memory import default_memory_store
 from tools.jarvis_tools import load_protocols, register_jarvis_tools
 from tools.system import get_system_status
+from tools.music import default_music_controller
 from storage import (
     default_conversation_storage,
     default_task_storage,
@@ -106,7 +112,11 @@ async def _prepare_ollama() -> None:
         response = await (await client.get_client()).post(
             f"{settings.ollama_base_url}/api/chat",
             json={"model": settings.llm_model,
-                  "messages": [{"role": "user", "content": "Reply with ready."}],
+                  "messages": [
+                      {"role": "system", "content": build_system_prompt(
+                          [f["fact"] for f in default_memory_store.all()])},
+                      {"role": "user", "content": "Reply with ready."}],
+                  "tools": register_jarvis_tools(create_default_registry()).get_schemas(),
                   "think": False, "stream": False, "keep_alive": "30m",
                   "options": {"num_ctx": settings.deck_num_ctx, "num_predict": 8}},
             timeout=180,
@@ -189,6 +199,15 @@ async def perform_graceful_shutdown() -> Dict[str, Any]:
     return {"status": "success", "results": results}
 
 
+async def _exit_when_orphaned(parent_pid: int, interval: float = 2.0) -> None:
+    """Stop the backend if the desktop app that started it is gone."""
+    while os.getppid() == parent_pid:
+        await asyncio.sleep(interval)
+    logger.warning("The JARVIS app has gone; shutting the backend down.")
+    await perform_graceful_shutdown()
+    os.kill(os.getpid(), signal.SIGTERM)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """FastAPI lifespan context manager for startup and graceful shutdown."""
@@ -196,9 +215,13 @@ async def lifespan(app: FastAPI):
     model_task = asyncio.create_task(_prepare_ollama())
     scheduler = ReminderScheduler(channel=_DeckNotificationChannel())
     scheduler.start()
+    parent = os.environ.get("JARVIS_PARENT_PID", "")
+    watchdog = asyncio.create_task(_exit_when_orphaned(int(parent))) if parent.isdigit() else None
     try:
         yield
     finally:
+        if watchdog and not watchdog.done() and not _is_shutting_down:
+            watchdog.cancel()
         await scheduler.stop()
         if not model_task.done():
             model_task.cancel()
@@ -231,12 +254,15 @@ app.add_middleware(
     allow_origin_regex=_ALLOWED_ORIGIN,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["X-Sample-Rate"],
 )
 
 
 @app.get("/api/vitals")
 async def get_vitals():
-    return await asyncio.to_thread(get_system_status)
+    status = await asyncio.to_thread(get_system_status)
+    status["music_playing"] = default_music_controller.get_state().value == "playing"
+    return status
 
 
 @app.get("/api/briefing")
@@ -331,6 +357,60 @@ class SpeakRequest(BaseModel):
     text: str = Field(..., min_length=1, max_length=4000)
 
 
+def _speech_vocabulary() -> str:
+    """Names the recogniser should expect: remembered facts and data/vocabulary.txt."""
+    words: List[str] = []
+    for fact in default_memory_store.all():
+        words += [w for w in re.findall(r"\b[A-Z][A-Za-z]{2,}\b", fact["fact"]) if w not in ("The", "User")]
+    try:
+        words += (settings.data_dir / "vocabulary.txt").read_text(encoding="utf-8").split("\n")
+    except OSError:
+        pass
+    unique = list(dict.fromkeys(w.strip() for w in words if w.strip()))[:25]
+    hint = "Commands for JARVIS, a desktop assistant."
+    return f"{hint} {', '.join(unique)}." if unique else hint
+
+
+@app.post("/api/voice/tts_stream")
+async def stream_voice(request: SpeakRequest):
+    """Stream synthesised speech as raw 16-bit mono audio for the app to play."""
+    global _tts_engine
+    try:
+        async with _tts_load_lock:
+            if _tts_engine is None:
+                from voice.tts import TextToSpeechEngine
+                _tts_engine = TextToSpeechEngine()
+            await asyncio.to_thread(lambda: _tts_engine.model)
+    except Exception as exc:
+        logger.exception("Local Pocket TTS failed to load")
+        raise HTTPException(status_code=500, detail="The voice engine could not start.") from exc
+    engine, stop, chunks = _tts_engine, threading.Event(), queue.Queue()
+
+    def produce() -> None:
+        try:
+            for piece in engine.stream_pcm(request.text, stop):
+                chunks.put(piece)
+        except Exception:
+            logger.exception("Streaming speech synthesis failed")
+        finally:
+            chunks.put(None)
+
+    async def consume():
+        threading.Thread(target=produce, daemon=True).start()
+        try:
+            while True:
+                piece = await asyncio.to_thread(chunks.get)
+                if piece is None:
+                    break
+                yield piece
+        finally:
+            stop.set()  # also runs when the listener interrupts
+
+    rate = getattr(engine.model, "sample_rate", settings.tts_sample_rate)
+    return StreamingResponse(consume(), media_type="application/octet-stream",
+                             headers={"X-Sample-Rate": str(rate)})
+
+
 @app.post("/api/voice/transcribe")
 async def transcribe_voice(request: Request):
     """Decode a browser-recorded audio clip and transcribe it with local Whisper."""
@@ -354,6 +434,7 @@ async def transcribe_voice(request: Request):
             if _stt_engine is None:
                 from voice.stt import SpeechToTextEngine
                 _stt_engine = SpeechToTextEngine()
+            _stt_engine.initial_prompt = _speech_vocabulary()
             result = await asyncio.to_thread(_stt_engine.transcribe_audio, samples, settings.stt_sample_rate)
         if result.error:
             raise RuntimeError(result.error)
@@ -404,6 +485,7 @@ class ChatResponse(BaseModel):
     tools_used: List[Dict[str, Any]] = []
     model: str
     status: str = "success"
+    needs_approval: bool = False
 
 
 @app.get("/api/diagnostics")
@@ -598,6 +680,11 @@ async def process_chat(request: ChatRequest):
                     raise HTTPException(status_code=502, detail=_AGENT_FAILURE)
                 else:
                     response_text = "Request processed."
+            needs_approval = any(
+                (rec.result.get("result") or rec.result).get("requires_confirmation")
+                if isinstance(rec.result.get("result") or rec.result, dict) else False
+                for rec in result.tool_records
+            ) or result.status.startswith(("waiting_for_approval", "awaiting_approval"))
             for rec in result.tool_records:
                 payload = rec.result.get("result") if isinstance(rec.result.get("result"), dict) else rec.result
                 ok = bool(rec.result.get("success")) and payload.get("success", True) is not False
@@ -621,9 +708,89 @@ async def process_chat(request: ChatRequest):
             tools_used=tools_used,
             model=used_model,
             status="success",
+            needs_approval=needs_approval,
         )
     finally:
         _system_state = "standby"
+
+
+_prime_task: Optional[asyncio.Task] = None
+
+
+async def _prime_agent_prompt() -> None:
+    """Re-read the agent prompt during idle time if the model has dropped it."""
+    await asyncio.sleep(1.5)
+    client = OllamaClient(base_url=settings.ollama_base_url, default_model=settings.llm_model,
+                          default_num_ctx=settings.deck_num_ctx, timeout=60.0)
+    try:
+        await client.chat(
+            messages=[{"role": "system", "content": build_system_prompt(
+                [f["fact"] for f in default_memory_store.all()])},
+                      {"role": "user", "content": "Ready?"}],
+            tools=register_jarvis_tools(create_default_registry()).get_schemas(),
+            options={"num_predict": 1},
+        )
+    except Exception as exc:
+        logger.debug("Prompt priming skipped: %s", exc)
+    finally:
+        await client.close()
+
+
+@app.post("/api/chat/stream")
+async def stream_chat(request: ChatRequest):
+    """One turn as newline-delimited JSON events, so replies start immediately."""
+    if _ollama_state != "ready":
+        raise HTTPException(status_code=503, detail=f"The local model is {_ollama_state}. Please wait.")
+    message = request.message.strip()
+    conv_id = request.conversation_id or "deck_session"
+
+    if _prime_task and not _prime_task.done():
+        _prime_task.cancel()
+
+    async def events():
+        global _latest_chat_latency_ms, _system_state, _prime_task
+        started = time.perf_counter()
+        first: Optional[float] = None
+        _system_state = "processing"
+        client = OllamaClient(base_url=settings.ollama_base_url, default_model=settings.llm_model,
+                              default_num_ctx=settings.deck_num_ctx, timeout=90.0)
+        try:
+            facts = [f["fact"] for f in default_memory_store.all()]
+            brain = Brain(
+                client=client,
+                registry_factory=lambda: register_jarvis_tools(create_default_registry()),
+                runtime_factory=create_agent_runtime,
+                conversations=default_conversation_storage, tasks=default_task_storage,
+                approvals=default_approval_manager, facts=facts,
+                protocols=sorted(load_protocols()), system_prompt=build_system_prompt(facts),
+            )
+            async for event in brain.respond(message, conv_id):
+                if first is None and event.get("type") == "delta":
+                    first = (time.perf_counter() - started) * 1000.0
+                yield json.dumps(event, default=str) + "\n"
+        except Exception:
+            logger.exception("Streaming turn failed")
+            yield json.dumps({"type": "delta", "text": _AGENT_FAILURE}) + "\n"
+        finally:
+            await client.close()
+            _system_state = "standby"
+        total = round((time.perf_counter() - started) * 1000.0, 1)
+        _latest_chat_latency_ms = round(first or total, 1)
+        yield json.dumps({"type": "done", "first_ms": round(first or total), "total_ms": round(total)}) + "\n"
+        _prime_task = asyncio.create_task(_prime_agent_prompt())
+
+    return StreamingResponse(events(), media_type="application/x-ndjson")
+
+
+class OpenRequest(BaseModel):
+    url: str = Field(..., min_length=1, max_length=2048)
+
+
+@app.post("/api/open")
+async def open_source(request: OpenRequest):
+    """Open a source link from an answer in the default browser."""
+    from tools.browser import open_website
+    return await asyncio.to_thread(open_website, request.url)
 
 
 @app.get("/api/tasks")

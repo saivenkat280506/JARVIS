@@ -170,8 +170,10 @@
                 </div>
               </button>
               <button id="wake-btn" class="wake-btn" type="button" aria-pressed="false"
-                title="Hands-free: say 'Jarvis' (Cmd+J)">HEY JARVIS: OFF</button>
+                title="Choose whether commands must start with 'Jarvis'">OPEN MIC</button>
             </div>
+
+            <button id="stage-open" class="wake-btn stage-open" type="button" title="Full voice mode">VOICE SCREEN ⤢</button>
 
             <!-- Clear Chat Action Button -->
             <button 
@@ -203,6 +205,12 @@
               <div id="transcription-text" class="shimmer-text">
                 Listening for speech…
               </div>
+            </div>
+
+            <div id="voice-dock" class="voice-dock" role="status">
+              <span class="voice-orb" aria-hidden="true"></span>
+              <span id="voice-label">VOICE MODE OFF</span>
+              <canvas id="voice-wave" width="384" height="28" aria-hidden="true"></canvas>
             </div>
 
             <div id="protocol-bar" class="protocol-bar" aria-label="Quick protocols"></div>
@@ -253,7 +261,33 @@
     <small>Click to skip</small>
   </div>
 
+  <section id="stage" class="stage" aria-label="JARVIS voice mode" hidden>
+    <header>
+      <span class="stage-brand">J.A.R.V.I.S.</span>
+      <button id="stage-close" type="button" title="Back to the console (Esc)">CONSOLE ✕</button>
+    </header>
+    <canvas id="orb" aria-hidden="true"></canvas>
+    <div id="stage-state" class="stage-state" role="status">STARTING</div>
+    <div class="stage-captions" aria-live="polite">
+      <p id="stage-you"></p>
+      <p id="stage-jarvis"></p>
+      <div id="stage-status"></div>
+      <div id="stage-sources" class="source-row"></div>
+    </div>
+    <footer>
+      <button id="stage-mic" type="button">MIC ON</button>
+      <button id="stage-stop" type="button" title="Space">INTERRUPT</button>
+      <button id="stage-barge" type="button" title="Let your voice cut in while JARVIS talks">VOICE INTERRUPT: ON</button>
+    </footer>
+  </section>
+
+  <div class="voice-frame" aria-hidden="true"></div>
+
+  <script src="vad.js"></script>
+  <script src="speech.js"></script>
   <script src="app.js"></script>
   <script src="jarvis.js"></script>
+  <script src="stage.js"></script>
+  <script src="voice.js"></script>
 </body>
 </html>

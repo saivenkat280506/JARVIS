@@ -1,6 +1,6 @@
 /**
  * JARVIS HUD layer: boot sequence, spoken greeting, live vitals, action feed,
- * one-tap protocols, spoken reminders and the hands-free "Jarvis" wake word.
+ * one-tap protocols and spoken reminders. Voice mode lives in voice.js.
  * Loaded after app.js and talks to it through window.JarvisCore.
  */
 document.addEventListener("DOMContentLoaded", () => {
@@ -32,6 +32,8 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   });
 
+  window.addEventListener("jarvis:tools", () => refreshVitals());
+
   // --- Clock and vitals ---
   function tickClock() {
     const now = new Date();
@@ -49,9 +51,11 @@ document.addEventListener("DOMContentLoaded", () => {
   }
 
   let warnedLowPower = false;
+  let musicPlaying = false;
   async function refreshVitals() {
     try {
       const v = await api("/api/vitals");
+      musicPlaying = Boolean(v.music_playing);
       const pct = (n) => (n === null || n === undefined ? "--" : `${n}%`);
       const low = v.battery_percent !== null && v.battery_percent <= 20 && !v.charging;
       gauge("gauge-battery", `${pct(v.battery_percent)}${v.charging ? "⚡" : ""}`, v.battery_percent, low);
@@ -149,175 +153,14 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   }
 
-  // --- Hands-free wake word ---
-  // Each phrase is captured only while someone is speaking, transcribed locally,
-  // and acted on only if it contains "Jarvis" (or directly follows it).
-  const wakeBtn = $("wake-btn");
-  const SPEECH_RMS = 0.025;
-  const SILENCE_MS = 1100;
-  const MAX_PHRASE_MS = 15000;
-  const IDLE_RESTART_MS = 4000;
-  let session = null;
-  let awaitingCommandUntil = 0;
-
-  // Whisper often mangles the name ("Jarmvis", "Hijarvas", "Jarim Vis"), so
-  // compare the opening words by spelling distance instead of exact text.
-  function distance(a, b) {
-    let row = Array.from({ length: b.length + 1 }, (_, i) => i);
-    for (let i = 1; i <= a.length; i++) {
-      const next = [i];
-      for (let j = 1; j <= b.length; j++) {
-        next[j] = Math.min(next[j - 1] + 1, row[j] + 1, row[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
-      }
-      row = next;
-    }
-    return row[b.length];
-  }
-
-  /** Text after the wake word, or null if the phrase was not addressed to JARVIS. */
-  function afterWakeWord(heard) {
-    const words = [...heard.matchAll(/[A-Za-z']+/g)];
-    for (let start = 0; start < Math.min(3, words.length); start++) {
-      for (const size of [1, 2]) {
-        const group = words.slice(start, start + size);
-        if (group.length < size) continue;
-        const name = group.map((w) => w[0].toLowerCase()).join("").replace(/^(hey|hi|okay|ok)(?=j)/, "");
-        if (/^j.*r.*v/.test(name) && distance(name, "jarvis") <= 2) {
-          const last = group[group.length - 1];
-          return heard.slice(last.index + last[0].length).replace(/^[\s,.!?:-]+/, "").trim();
-        }
-      }
-    }
-    return null;
-  }
-
-  async function handlePhrase(blob) {
-    const resp = await fetch(`${core.bridgeUrl}/api/voice/transcribe`, {
-      method: "POST", headers: { "Content-Type": blob.type }, body: blob, signal: AbortSignal.timeout(180000),
-    });
-    if (!resp.ok) throw new Error((await resp.json()).detail || "Transcription failed");
-    const heard = ((await resp.json()).text || "").trim();
-    if (!heard || core.isBusy()) return;
-    let command = afterWakeWord(heard);
-    if (command === null && Date.now() < awaitingCommandUntil) command = heard;
-    if (command === null) return;
-    awaitingCommandUntil = 0;
-    if (command.length < 3) {
-      log("WAKE WORD");
-      await core.speak(`Yes, ${title}?`);
-      awaitingCommandUntil = Date.now() + 8000;
-      core.setState("listening");
-      return;
-    }
-    log(`HEARD · ${command.slice(0, 50)}`);
-    core.submit(command);
-  }
-
-  async function startWake() {
-    const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } });
-    const context = new AudioContext();
-    await context.resume();
-    const analyser = context.createAnalyser();
-    analyser.fftSize = 1024;
-    context.createMediaStreamSource(stream).connect(analyser);
-    const samples = new Float32Array(analyser.fftSize);
-    const mimeType = MediaRecorder.isTypeSupported("audio/webm;codecs=opus") ? "audio/webm;codecs=opus" : "";
-    const current = { active: true };
-    let recorder = null, chunks = [], startedAt = 0, lastVoice = 0, loudFrames = 0, transcribing = false;
-
-    function finish(keep) {
-      if (!recorder) return;
-      const done = recorder, parts = chunks;
-      recorder = null;
-      done.onstop = async () => {
-        if (!keep || !current.active) return;
-        transcribing = true;
-        try {
-          await handlePhrase(new Blob(parts, { type: done.mimeType || "audio/webm" }));
-        } catch (err) {
-          log(`VOICE ERROR · ${err.message}`, false);
-        } finally {
-          transcribing = false;
-        }
-      };
-      done.stop();
-    }
-
-    function record() {
-      chunks = [];
-      const parts = chunks;
-      recorder = new MediaRecorder(stream, mimeType ? { mimeType } : undefined);
-      recorder.ondataavailable = (e) => { if (e.data.size) parts.push(e.data); };
-      recorder.start();
-      startedAt = Date.now();
-      lastVoice = 0;
-      loudFrames = 0;
-    }
-
-    const timer = setInterval(() => {
-      analyser.getFloatTimeDomainData(samples);
-      const rms = Math.sqrt(samples.reduce((sum, s) => sum + s * s, 0) / samples.length);
-      $("reactor").style.setProperty("--mic-level", Math.min(1, rms * 8).toFixed(2));
-      // Stay deaf while JARVIS is working or talking, so it never answers itself.
-      if (core.isBusy() || transcribing || !core.isConnected()) { finish(false); return; }
-      if (!recorder) { record(); return; }
-      const now = Date.now();
-      if (rms > SPEECH_RMS) { loudFrames++; lastVoice = now; }
-      const spoke = loudFrames >= 3;
-      if (spoke && (now - lastVoice > SILENCE_MS || now - startedAt > MAX_PHRASE_MS)) finish(true);
-      else if (!spoke && now - startedAt > IDLE_RESTART_MS) finish(false);
-    }, 60);
-
-    current.stop = () => {
-      current.active = false;
-      clearInterval(timer);
-      finish(false);
-      stream.getTracks().forEach((t) => t.stop());
-      context.close();
-      $("reactor").style.removeProperty("--mic-level");
-    };
-    return current;
-  }
-
-  function showWake(on) {
-    wakeBtn.textContent = `HEY JARVIS: ${on ? "ON" : "OFF"}`;
-    wakeBtn.classList.toggle("on", on);
-    wakeBtn.setAttribute("aria-pressed", String(on));
-  }
-
-  let toggling = false;
-  async function toggleWake() {
-    if (toggling) return;
-    toggling = true;
-    try {
-      if (session) {
-        session.stop();
-        session = null;
-        awaitingCommandUntil = 0;
-      } else {
-        session = await startWake();
-      }
-      showWake(Boolean(session));
-      log(session ? "HANDS-FREE ENGAGED · say “Jarvis”" : "HANDS-FREE OFF");
-    } catch (err) {
-      log(`MICROPHONE UNAVAILABLE · ${err.message}`, false);
-    } finally {
-      toggling = false;
-    }
-  }
-  wakeBtn.addEventListener("click", toggleWake);
-
   document.addEventListener("keydown", (event) => {
-    if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "j") {
-      event.preventDefault();
-      toggleWake();
-    } else if (event.key === "Escape") {
-      core.stopSpeech();
+    if (event.key === "Escape") {
       skipBoot = true;
       boot.classList.add("done");
     }
   });
 
-  // Hands-free stays off at launch: the microphone only opens when you ask for it.
+  window.JarvisHud = { log, title: () => title, musicPlaying: () => musicPlaying };
+
   runBoot();
 });
