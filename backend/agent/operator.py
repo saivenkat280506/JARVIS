@@ -16,6 +16,7 @@ import re
 from typing import Any, AsyncIterator, Dict, List, Optional
 
 from tools import hands
+from tools.overlay import overlay
 
 logger = logging.getLogger(__name__)
 
@@ -141,6 +142,7 @@ async def operate(client: Any, goal: str, app: str, done: Optional[List[str]] = 
         if app.lower() == "calculator" and (steps := calculator_steps(goal)):
             summing = True
         else:
+            overlay.status("Working out the steps", app)
             try:
                 steps = await _plan(client, goal, app, seen["items"])
             except Exception:

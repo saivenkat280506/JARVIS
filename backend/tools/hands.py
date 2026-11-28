@@ -1,7 +1,7 @@
 """Using apps on screen: finding buttons, moving the pointer, clicking and typing.
 
-The Swift helper in hands/hands.swift does the physical work. This module decides
-what is allowed:
+The Swift helper in hands/ does the physical work and tools/overlay.py shows it on
+screen. This module decides what is allowed:
 - terminals, code editors, password managers, system settings, permission
   prompts and AI assistants are never touched;
 - sending in messaging apps is always left to the user;
@@ -25,10 +25,11 @@ from typing import Any, Dict, List, Optional
 
 from agent.router import app_path, match_app
 from config.settings import settings
+from tools.overlay import overlay
 
 logger = logging.getLogger(__name__)
 
-_SOURCE = Path(__file__).resolve().parents[1] / "hands" / "hands.swift"
+_SOURCE_DIR = Path(__file__).resolve().parents[1] / "hands"
 _build_lock = threading.Lock()
 
 # Apps where a wrong click could run commands, expose secrets or grant access.
@@ -72,7 +73,8 @@ class HandsError(Exception):
 
 def helper_path() -> Path:
     """Compile the helper when it is missing or its source has changed."""
-    digest = hashlib.sha256(_SOURCE.read_bytes()).hexdigest()[:12]
+    sources = sorted(_SOURCE_DIR.glob("*.swift"))
+    digest = hashlib.sha256(b"".join(source.read_bytes() for source in sources)).hexdigest()[:12]
     target = settings.data_dir / "bin" / f"jarvis-hands-{digest}"
     with _build_lock:
         if target.is_file():
@@ -80,7 +82,7 @@ def helper_path() -> Path:
         target.parent.mkdir(parents=True, exist_ok=True)
         partial = target.with_suffix(".part")
         try:
-            res = subprocess.run(["/usr/bin/xcrun", "swiftc", "-O", "-swift-version", "5", str(_SOURCE),
+            res = subprocess.run(["/usr/bin/xcrun", "swiftc", "-O", "-swift-version", "5", *map(str, sources),
                                   "-o", str(partial)], capture_output=True, text=True, timeout=240, check=False)
         except (OSError, subprocess.SubprocessError) as exc:
             raise HandsError("I could not build my screen helper.") from exc
@@ -205,7 +207,8 @@ def _read_picture(window: Dict[str, Any]) -> List[Dict[str, Any]]:
             return []
         lines = _helper("ocr", path=str(picture))["lines"]
     return [{"role": "text", "label": line["label"], "enabled": True, "secure": False,
-             "x": window["x"] + line["cx"] * window["width"], "y": window["y"] + line["cy"] * window["height"]}
+             "x": window["x"] + line["cx"] * window["width"], "y": window["y"] + line["cy"] * window["height"],
+             "w": line.get("w", 0) * window["width"], "h": line.get("h", 0) * window["height"]}
             for line in lines]
 
 
@@ -213,6 +216,7 @@ def look(app: str = "") -> Dict[str, Any]:
     """The window and everything in it that can be named."""
     _require_permission()
     window = target(app)
+    overlay.status(f"Looking at {window['app']}", window["app"])
     items = _helper("elements", pid=window["pid"])["elements"]
     # The Apple menu restarts and logs out the Mac, so it is not offered at all.
     items = [i for i in items if not (i["role"] == "AXMenuBarItem" and i["label"] == "Apple")]
@@ -226,6 +230,14 @@ def risk_of(app: str, label: str) -> str:
     if is_messaging(app) and _SENDING.search(label):
         return "refuse"
     return "confirm" if _RISKY.search(label) else ""
+
+
+def _press(window: Dict[str, Any], item: Dict[str, Any], label: str, count: int = 1, right: bool = False) -> None:
+    """Take JARVIS's cursor to an item, then click it."""
+    travel = overlay.move(item["x"], item["y"], item.get("w", 0), item.get("h", 0),
+                          text=f"Clicking {label}", app=window["app"])
+    _helper("click", x=item["x"], y=item["y"], pid=window["pid"], count=count, right=right, travel=travel)
+    overlay.press(count)
 
 
 def _guarded(function):
@@ -265,7 +277,7 @@ def click(label: str, app: str = "", count: int = 1, right: bool = False,
         return {"success": False, "requires_confirmation": True,
                 "error": f"Pressing {shown} in {name} may not be reversible.",
                 "action": {"tool": "ui_click", "args": {"label": shown, "app": name, "count": count, "right": right}}}
-    _helper("click", x=item["x"], y=item["y"], pid=window["pid"], count=count, right=right)
+    _press(window, item, shown, count, right)
     verb = "Right-clicked" if right else "Double-clicked" if count == 2 else "Clicked"
     return {"success": True, "message": f"{verb} {shown} in {name}.", "label": shown, "app": name}
 
@@ -284,6 +296,7 @@ def type_words(text: str, app: str = "") -> Dict[str, Any]:
     if field.get("role") not in ("AXTextField", "AXTextArea", "AXComboBox"):
         return {"success": False, "error": f"No text box is selected in {window['app']}. "
                                            "Ask me to click the box first."}
+    overlay.typing(words)
     _helper("type", text=words, pid=window["pid"])
     return {"success": True, "message": f"Typed {words} into {window['app']}.", "app": window["app"]}
 
@@ -305,6 +318,7 @@ def press_keys(keys: str, app: str = "", approved: bool = False) -> Dict[str, An
     if destructive and not approved:
         return {"success": False, "requires_confirmation": True, "error": f"That shortcut can delete things in {name}.",
                 "action": {"tool": "ui_key", "args": {"keys": keys, "app": name}}}
+    overlay.keys(keys)
     _helper("key", keys=keys, pid=window["pid"])
     return {"success": True, "message": f"Pressed {keys.replace('cmd', 'command').replace('+', ' ')} in {name}.",
             "app": name}
@@ -317,8 +331,10 @@ def scroll(direction: str = "down", app: str = "") -> Dict[str, Any]:
     lines = {"down": -16, "up": 16, "bottom": -400, "top": 400}.get(direction)
     if lines is None:
         return {"success": False, "error": "I can scroll up, down, to the top or to the bottom."}
-    _helper("scroll", x=window["x"] + window["width"] / 2, y=window["y"] + window["height"] / 2,
-            pid=window["pid"], lines=lines)
+    x, y = window["x"] + window["width"] / 2, window["y"] + window["height"] / 2
+    travel = overlay.move(x, y, app=window["app"])
+    overlay.scroll(direction)
+    _helper("scroll", x=x, y=y, pid=window["pid"], lines=lines, travel=travel)
     return {"success": True, "message": f"Scrolled {direction} in {window['app']}.", "app": window["app"]}
 
 
@@ -343,7 +359,7 @@ def observe(app: str = "") -> Dict[str, Any]:
 def click_item(item: Dict[str, Any], app: str) -> Dict[str, Any]:
     """Click something returned by observe()."""
     window = target(app)
-    _helper("click", x=item["x"], y=item["y"], pid=window["pid"])
+    _press(window, item, item.get("label") or "the field")
     return {"success": True, "message": f"Clicked {item.get('label') or 'the field'} in {app}.", "app": app}
 
 

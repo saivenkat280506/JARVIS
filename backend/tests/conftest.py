@@ -15,6 +15,9 @@ import shutil
 import tempfile
 import pytest
 
+# Tests never draw on the real screen.
+os.environ["JARVIS_OVERLAY"] = "off"
+
 # 1. Establish isolated session database BEFORE any application imports
 _PROD_PATH = Path(__file__).resolve().parent.parent / "data" / "jarvis.db"
 

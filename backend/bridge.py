@@ -42,6 +42,7 @@ from agent.tool_registry import create_default_registry
 from agent.brain import Brain
 from agent.persona import build_greeting, build_system_prompt
 from tools import hands
+from tools import overlay as screen_overlay
 from security.approval import default_approval_manager
 from scheduler.reminder_scheduler import ReminderScheduler
 from scheduler.notifications import DefaultNotificationChannel
@@ -231,6 +232,7 @@ async def lifespan(app: FastAPI):
         if watchdog and not watchdog.done() and not _is_shutting_down:
             watchdog.cancel()
         await scheduler.stop()
+        screen_overlay.overlay.close()
         if not model_task.done():
             model_task.cancel()
             await asyncio.gather(model_task, return_exceptions=True)
@@ -810,6 +812,33 @@ async def stream_chat(request: StreamRequest):
         _prime_task = asyncio.create_task(_prime_agent_prompt())
 
     return StreamingResponse(events(), media_type="application/x-ndjson")
+
+
+class ControlRequest(BaseModel):
+    color: Optional[str] = Field(default=None, max_length=12)
+    edge: Optional[bool] = None
+
+
+@app.get("/api/control")
+async def get_control_style():
+    """How computer use looks on screen."""
+    return {**screen_overlay.preferences(), "colors": list(screen_overlay.COLOURS)}
+
+
+@app.post("/api/control")
+async def set_control_style(request: ControlRequest):
+    try:
+        return screen_overlay.save_preferences(request.color, request.edge)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+
+
+@app.post("/api/control/preview")
+async def preview_control_style():
+    """Play the on-screen effects without clicking or typing anything."""
+    if not await asyncio.to_thread(screen_overlay.overlay.demo):
+        raise HTTPException(status_code=503, detail="The screen overlay could not be started.")
+    return {"success": True}
 
 
 class OpenRequest(BaseModel):

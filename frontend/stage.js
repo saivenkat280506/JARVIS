@@ -30,6 +30,36 @@ document.addEventListener("DOMContentLoaded", () => {
     return mode;
   }
 
+  /** Instrument rings round the orb: turning with his state, swelling with sound. */
+  function rings(g, size, t, saturation, mode) {
+    const centre = size / 2;
+    const still = mode === "off" || window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    const speed = still ? 0 : mode === "thinking" ? 1.5 : 0.22;
+    const colour = (alpha) => `hsl(${hue} ${saturation}% 68% / ${alpha})`;
+    g.lineCap = "butt";
+    [[0.43, 0.006, [[0, 1.5], [2.2, 0.5], [3.4, 1.9]], 1, 0.55],
+      [0.455, 0.002, [[0.6, 2.4], [3.9, 1.7]], -0.7, 0.4]].forEach(([radius, width, arcs, way, alpha]) => {
+      g.lineWidth = size * width;
+      g.strokeStyle = colour(alpha);
+      arcs.forEach(([from, length]) => {
+        g.beginPath();
+        g.arc(centre, centre, size * (radius + energy * 0.012), from + t * speed * way, from + length + t * speed * way);
+        g.stroke();
+      });
+    });
+    g.lineWidth = Math.max(1, size * 0.002);
+    for (let i = 0; i < 72; i++) {
+      const angle = (i / 72) * Math.PI * 2;
+      const long = i % 6 === 0;
+      const inner = size * (long ? 0.472 : 0.48);
+      g.strokeStyle = colour(long ? 0.5 : 0.22);
+      g.beginPath();
+      g.moveTo(centre + Math.cos(angle) * inner, centre + Math.sin(angle) * inner);
+      g.lineTo(centre + Math.cos(angle) * size * 0.492, centre + Math.sin(angle) * size * 0.492);
+      g.stroke();
+    }
+  }
+
   function paint(time) {
     frame = requestAnimationFrame(paint);
     const mode = currentMode();
@@ -44,6 +74,7 @@ document.addEventListener("DOMContentLoaded", () => {
     const t = time / 1000;
     const centre = size / 2;
     g.clearRect(0, 0, size, size);
+    rings(g, size, t, saturation, mode);
     for (let layer = 3; layer >= 0; layer--) {
       const radius = size * (0.23 + layer * 0.028) * (1 + energy * 0.22) * (1 + 0.018 * Math.sin(t * 1.6 + layer));
       g.beginPath();

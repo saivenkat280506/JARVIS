@@ -24,6 +24,7 @@ from agent.persona import build_chat_prompt, build_research_prompt
 from config.settings import settings
 from storage.tasks import TaskStatus
 from tools import files, hands
+from tools.overlay import overlay
 
 logger = logging.getLogger(__name__)
 
@@ -107,6 +108,12 @@ def _spoken_files(items: List[Dict[str, str]], limit: int = 4) -> str:
 
 def _say(text: str) -> Event:
     return {"type": "delta", "text": text + " "}
+
+
+def _close_screen(state: str, text: str = "") -> Event:
+    """End a stretch of computer use, on screen and in the app. state: done, waiting or stopped."""
+    overlay.end(state, text)
+    return {"type": "control", "state": state, "text": text}
 
 
 def describe_result(tool: str, args: Dict[str, Any], result: Dict[str, Any]) -> str:
@@ -239,6 +246,8 @@ class Brain:
         request = router.clean_request(text)
 
         pending = _pending_ui.pop(conv, None)
+        if pending and not _YES.fullmatch(request):
+            overlay.end("hide")
         if pending and time.monotonic() < pending["expires"]:
             if _YES.fullmatch(request):
                 async for event in self._confirmed(pending, conv, text):
@@ -366,39 +375,58 @@ class Brain:
         _last_route[conv] = ("message" if "whatsapp_message" in tools
                              else "files" if tools & _FILE_TOOLS else "instant")
         registry, replies, opened = None, [], ""
-        for call in calls:
-            # "Open Notes and type hello": the typing belongs in the app just opened.
-            if call["tool"] in _SCREEN_TOOLS and opened and "app" not in call["args"]:
-                call = {"tool": call["tool"], "args": {**call["args"], "app": opened}}
-            if local := _LOCAL_TOOLS.get(call["tool"]):
-                payload = await asyncio.to_thread(local, **call["args"])
-                result = {"success": payload.get("success"), "result": payload, "error": payload.get("error")}
-            else:
-                registry = registry or self.registry_factory()
-                result = await registry.execute_async(call["tool"], call["args"])
-            payload = result.get("result")
-            ok = bool(result.get("success")) and not (isinstance(payload, dict) and payload.get("success") is False)
-            yield {"type": "tool", "tool": call["tool"], "args": call["args"], "ok": ok}
-            reply = describe_result(call["tool"], call["args"], result)
-            details = payload if isinstance(payload, dict) else {}
-            if call["tool"] in ("open_application", "quit_application"):
-                _last_app[conv] = call["args"]["name"]
-                opened = call["args"]["name"] if ok and call["tool"] == "open_application" else ""
-            if details.get("missing"):
-                _missing_app[conv] = (details["missing"], details.get("website"))
-            if details.get("requires_confirmation"):
-                replies.append(self._ask(conv, details["action"], reply))
-                self._remember_turn(conv, said, " ".join(replies))
-                yield _say(replies[-1])
-                yield {"type": "approval"}
-                return
-            if call["tool"] == "open_application" and ok and call["args"]["name"].lower() not in request.lower():
-                yield {"type": "corrected", "text": f"Heard as {call['args']['name']}"}
-            replies.append(reply)
-            yield _say(reply)
-            # Later screen steps assume this one worked.
-            if call["tool"] in _SCREEN_TOOLS and not ok:
-                break
+        on_screen = False
+        try:
+            for call in calls:
+                # "Open Notes and type hello": the typing belongs in the app just opened.
+                if call["tool"] in _SCREEN_TOOLS and opened and "app" not in call["args"]:
+                    call = {"tool": call["tool"], "args": {**call["args"], "app": opened}}
+                if call["tool"] in _SCREEN_TOOLS and not on_screen:
+                    on_screen = True
+                    await asyncio.to_thread(overlay.begin, call["args"].get("app", ""))
+                    yield {"type": "control", "state": "start", "app": call["args"].get("app", "")}
+                if local := _LOCAL_TOOLS.get(call["tool"]):
+                    payload = await asyncio.to_thread(local, **call["args"])
+                    result = {"success": payload.get("success"), "result": payload, "error": payload.get("error")}
+                else:
+                    registry = registry or self.registry_factory()
+                    result = await registry.execute_async(call["tool"], call["args"])
+                payload = result.get("result")
+                ok = bool(result.get("success")) and not (isinstance(payload, dict) and payload.get("success") is False)
+                yield {"type": "tool", "tool": call["tool"], "args": call["args"], "ok": ok}
+                reply = describe_result(call["tool"], call["args"], result)
+                details = payload if isinstance(payload, dict) else {}
+                if call["tool"] in ("open_application", "quit_application"):
+                    _last_app[conv] = call["args"]["name"]
+                    opened = call["args"]["name"] if ok and call["tool"] == "open_application" else ""
+                if details.get("missing"):
+                    _missing_app[conv] = (details["missing"], details.get("website"))
+                if details.get("requires_confirmation"):
+                    replies.append(self._ask(conv, details["action"], reply))
+                    self._remember_turn(conv, said, " ".join(replies))
+                    if on_screen:
+                        on_screen = False
+                        yield _close_screen("waiting")
+                    yield _say(replies[-1])
+                    yield {"type": "approval"}
+                    return
+                if call["tool"] == "open_application" and ok and call["args"]["name"].lower() not in request.lower():
+                    yield {"type": "corrected", "text": f"Heard as {call['args']['name']}"}
+                replies.append(reply)
+                if call["tool"] in _SCREEN_TOOLS:
+                    yield {"type": "control", "state": "step", "text": reply, "ok": ok}
+                yield _say(reply)
+                # Later screen steps assume this one worked.
+                if call["tool"] in _SCREEN_TOOLS and not ok:
+                    on_screen = False
+                    yield _close_screen("stopped")
+                    break
+            if on_screen:
+                on_screen = False
+                yield _close_screen("done")
+        finally:
+            if on_screen:  # interrupted part way
+                overlay.end("stopped")
         self._remember_turn(conv, said, " ".join(replies))
 
     def _app_follow_up(self, request: str, conv: str) -> Optional[router.Call]:
@@ -429,12 +457,23 @@ class Brain:
         """Carry out the one screen action the user has just approved."""
         yield {"type": "route", "route": "act"}
         tool, args = pending["action"]["tool"], pending["action"]["args"]
-        result = await asyncio.to_thread(_LOCAL_TOOLS[tool], **args, approved=True)
-        yield {"type": "tool", "tool": tool, "args": args, "ok": bool(result["success"])}
-        reply = result.get("message") or result.get("error") or "Done."
-        self._remember_turn(conv, said, reply)
-        yield _say(reply)
         resume = pending.get("resume")
+        on_screen = True
+        try:
+            await asyncio.to_thread(overlay.begin, args.get("app", ""), "Going ahead")
+            yield {"type": "control", "state": "start", "app": args.get("app", "")}
+            result = await asyncio.to_thread(_LOCAL_TOOLS[tool], **args, approved=True)
+            yield {"type": "tool", "tool": tool, "args": args, "ok": bool(result["success"])}
+            reply = result.get("message") or result.get("error") or "Done."
+            self._remember_turn(conv, said, reply)
+            yield {"type": "control", "state": "step", "text": reply, "ok": bool(result["success"])}
+            on_screen = False
+            if not (resume and result["success"]):
+                yield _close_screen("done" if result["success"] else "stopped")
+            yield _say(reply)
+        finally:
+            if on_screen:
+                overlay.end("stopped")
         if resume and result["success"]:
             resume = {**resume, "done": [*resume["done"], f"pressed {args.get('label') or args.get('keys')} (approved)"]}
             async for event in self._operate(resume["goal"], conv, resume["goal"], resume=resume):
@@ -451,22 +490,34 @@ class Brain:
         _last_route[conv] = "screen"
         if not resume:
             yield {"type": "route", "route": "act"}
-        yield {"type": "status", "text": f"Working in {spec['app'] or 'the app in front'}"}
-        async for event in operate(self.client, spec["goal"], spec["app"], spec.get("done"), spec.get("remaining")):
-            if event["type"] == "step":
-                yield {"type": "status", "text": event["text"]}
-                continue
-            _last_app[conv] = event["app"] or spec["app"]
-            if event["type"] == "confirm":
-                reply = self._ask(conv, event["action"], event["message"],
-                                  {key: event[key] for key in ("goal", "app", "done", "remaining")})
-                self._remember_turn(conv, said, reply)
-                yield _say(reply)
-                yield {"type": "approval"}
-                return
-            yield {"type": "tool", "tool": "operate_app", "args": {"app": event["app"]}, "ok": event["ok"]}
-            self._remember_turn(conv, said, event["message"])
-            yield _say(event["message"])
+        on_screen = True
+        try:
+            await asyncio.to_thread(overlay.begin, spec["app"] or "")
+            yield {"type": "control", "state": "start", "app": spec["app"]}
+            yield {"type": "status", "text": f"Working in {spec['app'] or 'the app in front'}"}
+            async for event in operate(self.client, spec["goal"], spec["app"], spec.get("done"),
+                                       spec.get("remaining")):
+                if event["type"] == "step":
+                    yield {"type": "control", "state": "step", "text": event["text"], "ok": True}
+                    yield {"type": "status", "text": event["text"]}
+                    continue
+                _last_app[conv] = event["app"] or spec["app"]
+                on_screen = False
+                if event["type"] == "confirm":
+                    reply = self._ask(conv, event["action"], event["message"],
+                                      {key: event[key] for key in ("goal", "app", "done", "remaining")})
+                    self._remember_turn(conv, said, reply)
+                    yield _close_screen("waiting")
+                    yield _say(reply)
+                    yield {"type": "approval"}
+                    return
+                yield _close_screen("done" if event["ok"] else "stopped")
+                yield {"type": "tool", "tool": "operate_app", "args": {"app": event["app"]}, "ok": event["ok"]}
+                self._remember_turn(conv, said, event["message"])
+                yield _say(event["message"])
+        finally:
+            if on_screen:  # interrupted part way
+                overlay.end("stopped")
 
     async def _compose(self, request: str, conv: str, said: str) -> AsyncIterator[Event]:
         """Have the model write something, then save it as a new file."""

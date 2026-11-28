@@ -140,7 +140,7 @@ NOTES += [{"role": "AXButton", "label": "New Note", "enabled": True, "x": 50, "y
 def test_clicking_a_named_button(monkeypatch):
     fake = FakeHands(monkeypatch, NOTES)
     result = hands.click("new note")
-    assert result["success"] and fake.did("click") == [{"x": 50, "y": 60, "pid": 7, "count": 1, "right": False}]
+    assert result["success"] and fake.did("click") == [{"x": 50, "y": 60, "pid": 7, "count": 1, "right": False, "travel": 0.25}]
 
 
 def test_risky_click_asks_first_and_runs_once_approved(monkeypatch):
