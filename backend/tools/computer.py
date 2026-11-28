@@ -9,6 +9,7 @@ import html
 import json
 import re
 import subprocess
+import time
 from pathlib import Path
 from typing import Any, Dict, List
 
@@ -58,14 +59,31 @@ def list_running_apps() -> Dict[str, Any]:
     return {"success": True, "apps": names, "message": f"Running: {', '.join(names)}."}
 
 
+def _is_running(name: str) -> bool | None:
+    listed = list_running_apps()
+    if not listed.get("success"):
+        return None
+    return name.lower() in {a.replace("\u200e", "").strip().lower() for a in listed["apps"]}
+
+
 def quit_application(name: str) -> Dict[str, Any]:
     """Ask an app to quit normally, so it can still prompt about unsaved work."""
     clean = name.strip()
     if not _APP_NAME.match(clean) or clean.lower() in _PROTECTED:
         return {"success": False, "error": "I will not close that."}
-    return _run(["on run argv", "if application (item 1 of argv) is running then",
-                 "tell application (item 1 of argv) to quit", "end if", "end run"],
-                f"Closed {clean}.", clean)
+    if _is_running(clean) is False:
+        return {"success": True, "message": f"{clean} is not open."}
+    outcome = _run(["on run argv", "if application (item 1 of argv) is running then",
+                    "tell application (item 1 of argv) to quit", "end if", "end run"],
+                   f"Closed {clean}.", clean)
+    if not outcome["success"]:
+        return outcome
+    for _ in range(8):
+        if not _is_running(clean):
+            return outcome
+        time.sleep(0.25)
+    return {"success": True, "message": f"I asked {clean} to close, but it is still open. "
+                                        "It may be waiting for you to save something."}
 
 
 def media_control(action: str) -> Dict[str, Any]:
@@ -108,22 +126,6 @@ def open_folder(name: str) -> Dict[str, Any]:
         return {"success": False, "error": "I can open Downloads, Documents, Desktop or Pictures."}
     res = subprocess.run(["/usr/bin/open", str(path)], capture_output=True, text=True, timeout=10, check=False)
     return _outcome(res, f"Opened {path.name}.")
-
-
-def find_files(query: str) -> Dict[str, Any]:
-    """Spotlight search by file name inside the home folder. Names only."""
-    clean = query.strip()
-    if len(clean) < 2 or clean.startswith("-"):
-        return {"success": False, "error": "Give me at least part of the file name."}
-    try:
-        res = subprocess.run(["/usr/bin/mdfind", "-onlyin", str(Path.home()), "-name", clean],
-                             capture_output=True, text=True, timeout=10, check=False)
-    except (OSError, subprocess.SubprocessError):
-        return {"success": False, "error": "Spotlight did not respond."}
-    found = [Path(p) for p in res.stdout.splitlines()
-             if "/Library/" not in p and "/node_modules/" not in p and "/." not in p]
-    return {"success": True, "count": len(found),
-            "files": [f"{p.name} in {p.parent.name}" for p in found[:8]]}
 
 
 def type_text(text: str, app: str) -> Dict[str, Any]:

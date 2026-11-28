@@ -30,6 +30,8 @@ class STTResult:
     audio_duration_sec: float
     is_empty: bool = False
     error: Optional[str] = None
+    # Average log probability of the words: nearer zero is surer.
+    confidence: Optional[float] = None
 
 
 class AudioRecorder:
@@ -448,7 +450,15 @@ class SpeechToTextEngine:
                 vad_filter=True,
                 vad_parameters=dict(min_silence_duration_ms=500),
             )
-            transcribed_text = " ".join(seg.text for seg in segments).strip()
+            # Whisper's own test for words it invented from noise.
+            def number(segment, name: str) -> float:
+                value = getattr(segment, name, 0.0)
+                return value if isinstance(value, float) else 0.0
+
+            kept = [s for s in segments
+                    if not (number(s, "no_speech_prob") > 0.6 and number(s, "avg_logprob") < -1.0)]
+            transcribed_text = " ".join(seg.text for seg in kept).strip()
+            scores = [number(s, "avg_logprob") for s in kept]
             latency_sec = time.perf_counter() - t0
 
             return STTResult(
@@ -456,6 +466,7 @@ class SpeechToTextEngine:
                 latency_sec=latency_sec,
                 audio_duration_sec=audio_duration_sec,
                 is_empty=(len(transcribed_text) == 0),
+                confidence=round(sum(scores) / len(scores), 3) if scores else None,
             )
         except Exception as exc:
             latency_sec = time.perf_counter() - t0

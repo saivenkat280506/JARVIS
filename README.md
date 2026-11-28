@@ -89,19 +89,52 @@ must be allowed for JARVIS in macOS Privacy & Security settings.
   with Esc to reach the console. It listens (LISTENING), stands by after 10 quiet
   seconds (HEARING) and wakes as soon as you speak.
 - **Interrupt** by talking over him, saying "stop", pressing Space or the button.
-  He pauses when he hears you and carries on if it was only his own voice. Turn
-  VOICE INTERRUPT off if he keeps pausing on loud speakers.
+  He pauses when he hears you, carries on if it was only his own voice, and
+  otherwise stops and listens. "Stop, what's the weather?" works in one breath.
+- **Change the subject freely.** An unrelated question is answered without the
+  earlier conversation. Wording such as "how old is he?", "say that more simply"
+  or "back to what we were discussing" brings it back, and after an interruption
+  he only assumes you heard what was actually spoken.
+- **"Continue"** resumes the reply you cut off, even after another question.
+  Turn VOICE INTERRUPT off if he keeps pausing on loud speakers.
 - Any speech counts as a command in **OPEN MIC**; choose **NAME REQUIRED** in a
   noisy room (automatic while music plays). Cmd+J turns the microphone off.
 - **Live answers:** "Who won the match?", "Latest news about space", "Weather in
   Delhi". Chain steps: "Open Calculator and tell me the weather in Delhi".
-- **Computer control:** open, quit and list apps, volume, music, dark mode, Notes,
-  typing into an app (never presses Return), finding files, locking the screen.
+- **Computer control:** open, quit and list apps and common websites, volume, music,
+  dark mode, Notes, typing into an app (never presses Return), locking the screen.
   macOS asks for Automation or Accessibility permission the first time.
+- **Files:** "Find my resume", "Search for PDF files in my downloads", "Show me my
+  recent files", "What's on my desktop", then "open the first one" or "show it in
+  Finder". "Create a file called shopping list with milk and eggs", "Make a folder
+  called Semester Six", "Write a leave letter and save it to my documents". New files
+  go only in Desktop, Documents or Downloads, nothing is overwritten or deleted, and
+  anything that could run when opened is only shown in Finder.
+- **Using apps on screen:** "Click the equals button", "Double click Downloads",
+  "Press command N", "Type hello", "Scroll down", "New tab", "What can I click?", or a
+  goal such as "In Calculator, calculate 12 times 4" or "Create a new document in
+  TextEdit". A cyan ring labelled JARVIS glides to each button and clicks it. Move
+  the mouse yourself to stop it. It reads each app's own button names (and falls back
+  to reading the window's text), then asks the model to pick the next item from that
+  list, one step at a time, up to ten. Needs **Accessibility** permission: System
+  Settings, Privacy and Security, Accessibility, switch on JARVIS (he opens it for
+  you the first time; the Screen Recording permission is used for the fallback).
+  Safety limits: he never operates terminals, code editors, password managers,
+  System Settings or AI assistants; never types into password fields or presses
+  Return for you; never presses Send in messaging apps; and asks for "Jarvis, confirm"
+  before anything that sends, deletes, buys, installs, shares or allows. He only
+  types words you said, never text read off the screen.
+- **WhatsApp:** "Open WhatsApp and send Kartik hi". JARVIS writes the draft in
+  that chat; **you press Return to send**. Names are looked up in the Mac's Contacts
+  app (allow it when asked), or in `contacts.json` in the data directory:
+  `{"Kartik": "+91 98765 43210"}`. Without a number he copies the message and opens
+  WhatsApp for you to pick the chat.
 - **Vision:** "What's on my screen?" or "Look at me, what am I holding?" Needs the
   Screen Recording / Camera permission. Images stay on this Mac.
 - **Names heard wrongly?** Put them one per line in `vocabulary.txt` in the data
-  directory. For more accurate (slower) recognition set `STT_MODEL_NAME=small.en`.
+  directory. Finished sentences use Whisper `small.en` (downloaded on first use,
+  about 460 MB) and live captions use `base.en`; set `STT_FINAL_MODEL=base.en` to
+  trade accuracy for speed.
 
 ### How a request is handled
 
@@ -112,13 +145,19 @@ must be allowed for JARVIS in macOS Privacy & Security settings.
 | Facts that change | Search, read pages, summarise | One call, **no tools** |
 | Conversation | Streamed reply | One call |
 | Other actions | Tool-using agent with approvals | Several calls |
-| Unclear or multi-part | Broken into steps first | One extra call |
+| Unclear | The model first picks the kind (about half a second) | One short call |
+| Multi-part | Broken into steps first | One extra call |
 
 Searches, weather and news requests leave your Mac (DuckDuckGo, Bing as backup,
 Wikipedia, Google News, Open-Meteo and the pages read). No account or key is used.
 Speech, the language model and vision stay local. Small models can still mix up
 details, so check the source links for anything that matters.
 
+- "Say that again" repeats the last reply; "tell me a joke" is answered instantly.
+- To check how often requests are understood, run
+  `.venv/bin/python scripts/eval_understanding.py --misses`. To check speech
+  recognition with your own voice, run `.venv/bin/python scripts/voice_check.py`
+  (recordings stay in the data directory).
 - "Remember that ..." / "What do you remember?" / "Forget ..." uses long-term memory.
 - "Open Spotify", "Set the volume to 30", "Remind me to stretch in 20 minutes"
   (reminders are announced aloud while the app is open).

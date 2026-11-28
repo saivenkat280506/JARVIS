@@ -461,6 +461,8 @@ document.addEventListener("DOMContentLoaded", () => {
   if (clearChatBtn) {
     clearChatBtn.addEventListener("click", async () => {
       interrupt();
+      unsaid = null;
+      heardBeforeCut = null;
       chatHistory = [];
       renderMessages([]);
       try {
@@ -508,14 +510,42 @@ document.addEventListener("DOMContentLoaded", () => {
   let currentTurn = null;
   const emit = (name, detail) => window.dispatchEvent(new CustomEvent(name, { detail }));
 
-  function interrupt() {
+  // What was left unsaid, and what had been heard, when the user last cut in.
+  let unsaid = null;
+  let heardBeforeCut = null;
+
+  function halt() {
     if (currentTurn) {
       currentTurn.cancel();
       currentTurn = null;
       isProcessing = false;
     }
-    player.stop();
+    return player.stop();
+  }
+
+  /** The user wants JARVIS to stop and listen. */
+  function interrupt() {
+    const writing = Boolean(currentTurn);
+    if (!writing && !player.active) return;
+    const { heard, leftover } = halt();
+    heardBeforeCut = heard;
+    // A finished reply can be resumed from here; an unfinished one is resumed by the backend.
+    unsaid = !writing && leftover.length ? { sentences: leftover, at: Date.now() } : null;
     emit("jarvis:interrupted", {});
+  }
+
+  function resumeReply(query) {
+    const { sentences } = unsaid;
+    unsaid = null;
+    heardBeforeCut = null;
+    const now = new Date().toISOString();
+    const reply = { role: "agent", text: sentences.join(" "), created_at: now, finishedAt: Date.now() };
+    chatHistory.push({ role: "user", text: query, created_at: now }, reply);
+    renderMessages(chatHistory);
+    commandInput.value = "";
+    emit("jarvis:turn", { query });
+    emit("jarvis:said", { text: reply.text });
+    if (speakerEnabled) sentences.forEach((s) => player.say(s));
   }
 
   async function waitForModel(reply, signal) {
@@ -538,6 +568,12 @@ document.addEventListener("DOMContentLoaded", () => {
   async function submitCommand(query) {
     if (!query) return;
     interrupt();
+    if (JarvisVAD.isResume(query) && unsaid && Date.now() - unsaid.at < 300000) {
+      resumeReply(query);
+      return;
+    }
+    const heard = heardBeforeCut;
+    heardBeforeCut = null;
 
     const now = new Date().toISOString();
     const reply = { role: "agent", text: "", status: "Thinking…", streaming: true, tools: [], sources: [], created_at: now };
@@ -604,7 +640,8 @@ document.addEventListener("DOMContentLoaded", () => {
       await waitForModel(reply, controller.signal);
       const response = await fetch(`${BRIDGE_URL}/api/chat/stream`, {
         method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ message: query.slice(0, 2000), conversation_id: "deck_session" }),
+        body: JSON.stringify({ message: query.slice(0, 2000), conversation_id: "deck_session",
+          heard: heard === null ? null : heard.slice(-4000) }),
         signal: AbortSignal.any ? AbortSignal.any([controller.signal, AbortSignal.timeout(300000)]) : controller.signal,
       });
       if (!response.ok || !response.body) {
@@ -631,6 +668,7 @@ document.addEventListener("DOMContentLoaded", () => {
       if (!controller.signal.aborted) {
         chunker.flush();
         reply.streaming = false;
+        reply.finishedAt = Date.now();
         reply.status = "";
         paintAgent(reply);
         emit("jarvis:event", { type: "end", reply });
@@ -661,6 +699,12 @@ document.addEventListener("DOMContentLoaded", () => {
     outputLevel: () => player.level(),
     state: () => currentState,
     needsApproval: () => approvalPending,
+    // True shortly after JARVIS asked something, when a one-word reply makes sense.
+    awaitingAnswer() {
+      const last = chatHistory[chatHistory.length - 1];
+      return Boolean(last && last.role === "agent" && /\?\s*$/.test(last.text || "")
+        && Date.now() - (last.finishedAt || Date.parse(last.created_at)) < 30000);
+    },
     setMic(on) {
       voiceModeOn = on;
       updateMicUI();

@@ -127,7 +127,7 @@ document.addEventListener("DOMContentLoaded", () => {
       }));
     }
   });
-  window.addEventListener("jarvis:interrupted", () => { status.textContent = ""; });
+  window.addEventListener("jarvis:interrupted", () => { status.textContent = "Interrupted. Go ahead, I'm listening."; });
 
   $("stage-open").addEventListener("click", () => setOpen(true));
   $("stage-close").addEventListener("click", () => setOpen(false));

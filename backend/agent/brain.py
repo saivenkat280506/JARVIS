@@ -11,14 +11,19 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import random
 import re
+import time
 from datetime import datetime
 from typing import Any, AsyncIterator, Callable, Dict, List, Optional
 
 from agent import router, web
+from agent.file_intents import file_intent
+from agent.operator import operate
 from agent.persona import build_chat_prompt, build_research_prompt
 from config.settings import settings
 from storage.tasks import TaskStatus
+from tools import files, hands
 
 logger = logging.getLogger(__name__)
 
@@ -30,8 +35,74 @@ _awaiting_city: Dict[str, bool] = {}
 # The place last asked about, so "and tomorrow?" keeps meaning the same city.
 _last_city: Dict[str, str] = {}
 _last_route: Dict[str, str] = {}
+# How many stored turns belong to the topic now being discussed.
+_topic_turns: Dict[str, int] = {}
+# The prompt and partial answer of a reply that was cut off while being written.
+_unfinished: Dict[str, tuple] = {}
 # Agent runs keep going if the user interrupts, so an action is never cut in half.
 _running_actions: set = set()
+
+# Told verbatim: a small model repeats itself and sometimes refuses.
+_JOKES = (
+    "Why do programmers prefer dark mode? Because light attracts bugs.",
+    "Why don't scientists trust atoms? Because they make up everything.",
+    "I told my computer I needed a break, and it froze.",
+    "Why did the scarecrow win an award? He was outstanding in his field.",
+    "There are ten kinds of people: those who understand binary, and those who do not.",
+    "Why did the developer go broke? He used up all his cache.",
+    "I would tell you a UDP joke, but you might not get it.",
+    "Why was the maths book unhappy? It had too many problems.",
+    "What do you call a fish with no eyes? A fsh.",
+    "Why don't skeletons argue? They haven't the stomach for it.",
+    "I asked the librarian for a book on paranoia. She whispered that it was right behind me.",
+    "Why did the bicycle fall over? It was two tired.",
+    "Parallel lines have so much in common. A pity they will never meet.",
+    "Why did the coffee file a police report? It got mugged.",
+    "A SQL query walks into a bar, approaches two tables and asks, may I join you?",
+)
+_jokes_told: List[str] = []
+# A screen action waiting for a yes, and an app that turned out not to be installed.
+_pending_ui: Dict[str, Dict[str, Any]] = {}
+_missing_app: Dict[str, tuple] = {}
+_last_app: Dict[str, str] = {}
+_CONFIRM_SECONDS = 60
+_YES = re.compile(r"(?:(?:yes|yeah|yep|sure|ok|okay)[,. ]*)?(?:yes|yeah|yep|confirm(?:ed)?|proceed|go ahead|do it|"
+                  r"approve(?:d)?)(?: please)?[.! ]*", re.I)
+_NO = re.compile(r"(?:no|nope|cancel(?: that| it)?|don'?t(?: do it)?|stop|never ?mind)[.! ]*", re.I)
+_WEB_YES = re.compile(
+    r"(?:(?:yes|yeah|sure|ok|okay)(?: please)?[,. ]*)?(?:yes|yeah|sure|ok|okay|please do|do it|go ahead|"
+    r"open it|(?:open )?(?:it )?(?:in|on) (?:the |my )?(?:browser|web(?:site)?))(?: please)?[.! ]*", re.I)
+_SAYS_INSTALLED = re.compile(r"\b(?:installed|(?:on|in) (?:the |my )?dock|i (?:do )?have (?:it|that|the app)|"
+                             r"it(?:'s| is) there)\b", re.I)
+_SCREEN_TOOLS = {"ui_click", "ui_type", "ui_key", "ui_scroll", "ui_look"}
+_FILE_TOOLS = {"search_files", "list_folder", "open_result", "reveal_result", "open_file",
+               "create_file", "create_folder"}
+# Instant actions only the voice path needs, so they stay out of the agent's tool list.
+_LOCAL_TOOLS: Dict[str, Callable[..., Dict[str, Any]]] = {
+    "list_folder": files.list_folder,
+    "open_result": files.open_result,
+    "reveal_result": files.reveal_result,
+    "list_installed_apps": lambda: {"success": True, "apps": router.installed_apps()},
+    "ui_click": hands.click,
+    "ui_type": hands.type_words,
+    "ui_key": hands.press_keys,
+    "ui_scroll": hands.scroll,
+    "ui_look": hands.describe,
+}
+
+
+def _tell_joke() -> str:
+    if len(_jokes_told) >= len(_JOKES):
+        _jokes_told.clear()
+    joke = random.choice([j for j in _JOKES if j not in _jokes_told])
+    _jokes_told.append(joke)
+    return joke
+
+
+def _spoken_files(items: List[Dict[str, str]], limit: int = 4) -> str:
+    listed = [f"{lead} {item['name'].replace('_', ' ')}, in {item['folder']}."
+              for lead, item in zip(("First:", "Second:", "Third:", "Fourth:"), items[:limit])]
+    return " ".join(listed)
 
 
 def _say(text: str) -> Event:
@@ -48,7 +119,27 @@ def describe_result(tool: str, args: Dict[str, Any], result: Dict[str, Any]) -> 
         ok = result.get("success")
     if not ok:
         error = (payload.get("error") if isinstance(payload, dict) else None) or result.get("error")
+        # These errors are already whole sentences meant for the user.
+        if error and (tool in _SCREEN_TOOLS or (isinstance(payload, dict) and payload.get("missing"))):
+            return str(error)
         return f"I could not do that, {title}. {error or ''}".strip()
+    if tool == "search_files":
+        count = payload["count"]
+        if not count:
+            return f"I found nothing matching that, {title}."
+        inside = " that mention it" if payload.get("by_contents") else ""
+        found = f"I found {count} {'item' if count == 1 else 'items'}{inside}. {_spoken_files(payload['files'])}"
+        return f"{found} Say open the first one, or show it in Finder."
+    if tool == "list_folder":
+        count = payload["count"]
+        if not count:
+            return f"Your {payload['folder']} folder is empty."
+        names = ", ".join(i["name"].replace("_", " ") for i in payload["files"][:5])
+        return (f"Your {payload['folder']} folder has {count} {'item' if count == 1 else 'items'}. "
+                f"The most recent: {names}.")
+    if tool == "list_installed_apps":
+        apps = payload["apps"]
+        return f"You have {len(apps)} apps installed, including {', '.join(apps[:12])}. Ask me to open any of them."
     if tool == "get_local_time":
         return f"It is {payload['readable_time'][:5].lstrip('0')} {payload['readable_time'][-2:]} on {payload['readable_date']}."
     if tool == "calculate":
@@ -64,7 +155,6 @@ def describe_result(tool: str, args: Dict[str, Any], result: Dict[str, Any]) -> 
     fixed = {
         "remember": f"Noted, {title}.",
         "open_application": str(payload.get("message", "")).replace("Opened", "Opening") if isinstance(payload, dict) else "Opening it.",
-        "quit_application": f"Closing {args.get('name')}.",
         "play_music": "Playing your music.",
         "pause_music": "Music paused.",
         "resume_music": "Resuming.",
@@ -95,14 +185,31 @@ class Brain:
         self.facts = facts
         self.protocols = protocols
         self.system_prompt = system_prompt
+        # Earlier turns this request may see. Empty when it opens a new topic.
+        self.context: List[Dict[str, Any]] = []
 
     # -- helpers ------------------------------------------------------------
     def _history(self, conv: str) -> List[Dict[str, Any]]:
         history = self.conversations.get_bounded_history(conversation_id=conv, max_turns=4, max_chars=3000)
         return [m for m in history if m.get("role") in ("user", "assistant") and m.get("content")]
 
+    def _select_context(self, request: str, conv: str, heard: Optional[str]) -> None:
+        """Share history only with requests that continue it."""
+        recent = self._history(conv)
+        if heard is not None and recent and recent[-1]["role"] == "assistant":
+            # The user cut the last reply off: they only know what they heard.
+            recent[-1] = {"role": "assistant", "content": f"{heard.strip()} (interrupted here)"}
+        if not router.is_followup(request, recent):
+            self.context = []
+            _topic_turns[conv] = 0
+            return
+        turns = 4 if router.refers_further_back(request) else max(1, _topic_turns.get(conv, 4))
+        starts = [i for i, m in enumerate(recent) if m["role"] == "user"]
+        self.context = recent[starts[-min(turns, len(starts))]:] if starts else recent
+
     def _remember_turn(self, conv: str, user: str, reply: str) -> None:
         if reply.strip():
+            _topic_turns[conv] = _topic_turns.get(conv, 0) + 1
             self.conversations.append_turn(conv, [
                 {"role": "user", "content": user}, {"role": "assistant", "content": reply.strip()}])
 
@@ -122,17 +229,62 @@ class Brain:
         return None
 
     # -- the turn -------------------------------------------------------------
-    async def respond(self, text: str, conv: str) -> AsyncIterator[Event]:
+    async def respond(self, text: str, conv: str, heard: Optional[str] = None) -> AsyncIterator[Event]:
         if self._approval_waiting(conv):
+            self.context = self._history(conv)
             async for event in self._act(text, conv):
                 yield event
             return
 
         request = router.clean_request(text)
 
-        if _awaiting_city.pop(conv, False) and len(request.split()) <= 5 and router.classify(request) in ("plan", "weather", "chat"):
+        pending = _pending_ui.pop(conv, None)
+        if pending and time.monotonic() < pending["expires"]:
+            if _YES.fullmatch(request):
+                async for event in self._confirmed(pending, conv, text):
+                    yield event
+                return
+            if _NO.fullmatch(request):
+                reply = f"Cancelled, {settings.user_title}."
+                self._remember_turn(conv, text, reply)
+                yield _say(reply)
+                return
+
+        if follow := self._app_follow_up(request, conv):
+            self.context = []
+            async for event in self._instant(request, conv, text, calls=[follow]):
+                yield event
+            return
+
+        if router.is_resume(request):
+            async for event in self._resume(conv, text, heard):
+                yield event
+            return
+
+        if _awaiting_city.pop(conv, False) and router.looks_like_place(request):
             city = re.sub(r"^(?:in|at|for)\s+", "", request.rstrip(".!?"), flags=re.I)
             async for event in self._weather(f"weather in {city}", conv, text):
+                yield event
+            return
+
+        if _last_route.get(conv) == "message" and re.fullmatch(
+                r"(?:yes,? )?(?:send(?: it| the message| that)?(?: now)?|confirm)[.! ]*", request, re.I):
+            reply = f"I leave sending to you, {settings.user_title}. Press Return in WhatsApp."
+            self._remember_turn(conv, text, reply)
+            yield _say(reply)
+            return
+
+        if _last_route.get(conv) == "joke" and re.fullmatch(
+                r"(?:(?:yes|please),? )?(?:another|one more|more|next)(?: one)?(?: please)?[?.! ]*", request, re.I):
+            self.context = []
+            async for event in self._instant(request, conv, text, calls=[{"tool": "tell_joke", "args": {}}]):
+                yield event
+            return
+
+        # "Open it" only means a file straight after one was listed or made.
+        if _last_route.get(conv) == "files" and (found := file_intent(request, after_listing=True)):
+            self.context = []
+            async for event in self._instant(request, conv, text, calls=[found]):
                 yield event
             return
 
@@ -141,21 +293,33 @@ class Brain:
                 yield event
             return
 
+        self._select_context(request, conv, heard)
+
         tasks = None
-        if router.fast_intents(request, self.protocols):
+        if router.operate_request(request, router.match_app):
+            tasks = [router.Task("operate", request)]
+        elif router.fast_intents(request, self.protocols):
             tasks = [router.Task("instant", request)]
-        if tasks is None or len(router.fast_intents(request, self.protocols)) == 1:
+        if tasks is None or (tasks[0].kind == "instant" and len(router.fast_intents(request, self.protocols)) == 1):
             tasks = router.breakdown(request, self.protocols) or tasks
+        if tasks is None and router.compose_request(request):
+            tasks = [router.Task("compose", request)]
 
         if tasks is None:
             route = router.classify(request)
-            if route == "search" and router.needs_context(request) and self._history(conv):
-                route = "plan"
-            if route == "plan":
+            wants_search = route == "search"
+            if route == "search" and self.context:
+                tasks = [router.Task("search", await self._standalone(request, conv))]
+            elif self.context and _last_route.get(conv) == "search" and router.continues_lookup(request):
+                tasks = [router.Task("search", await self._standalone(request, conv))]
+            elif route == "plan" and not router.is_compound(request):
+                yield {"type": "status", "text": "Thinking it through"}
+                tasks = [await self._decide(request, conv)]
+            elif route == "plan":
                 yield {"type": "status", "text": "Thinking it through"}
                 tasks = await self._plan(request, conv)
                 # A factual follow-up must be looked up, not answered from stale memory.
-                if len(tasks) == 1 and tasks[0].kind == "chat" and router.is_factual(request):
+                if len(tasks) == 1 and tasks[0].kind == "chat" and (wants_search or router.is_factual(request)):
                     tasks = [router.Task("search", await self._standalone(request, conv))]
             else:
                 tasks = [router.Task(route, request)]
@@ -163,11 +327,16 @@ class Brain:
         if len(tasks) > 1:
             yield {"type": "plan", "steps": [{"kind": t.kind, "text": t.text} for t in tasks]}
 
+        shared = self.context
         for number, task in enumerate(tasks, 1):
+            if len(tasks) > 1:
+                # Each part of a multi-part request only sees history it refers to.
+                self.context = shared if router.is_followup(task.text, shared) else []
             if len(tasks) > 1:
                 yield {"type": "step", "number": number}
             handler = {"instant": self._instant, "act": self._act, "chat": self._chat,
-                       "weather": self._weather, "search": self._search, "news": self._news}[task.kind]
+                       "weather": self._weather, "search": self._search, "news": self._news,
+                       "compose": self._compose, "operate": self._operate}[task.kind]
             # A single task is stored in the user's own words, not the planner's.
             said = text if len(tasks) == 1 else task.text
             try:
@@ -179,27 +348,180 @@ class Brain:
                 logger.exception("Step failed (%s)", task.kind)
                 yield _say(_FAILURE)
 
-    async def _instant(self, request: str, conv: str, said: str) -> AsyncIterator[Event]:
+    async def _instant(self, request: str, conv: str, said: str,
+                       calls: Optional[List[router.Call]] = None) -> AsyncIterator[Event]:
         yield {"type": "route", "route": "instant"}
-        _last_route[conv] = "instant"
-        registry, replies = self.registry_factory(), []
-        for call in router.fast_intents(request, self.protocols) or []:
-            result = await registry.execute_async(call["tool"], call["args"])
+        calls = calls or router.fast_intents(request, self.protocols) or []
+        tools = {c["tool"] for c in calls}
+        if tools == {"repeat_last"}:
+            last = next((m["content"] for m in reversed(self._history(conv)) if m["role"] == "assistant"), "")
+            yield _say(last or f"I have not said anything yet, {settings.user_title}.")
+            return
+        if tools == {"tell_joke"}:
+            joke = _tell_joke()
+            _last_route[conv] = "joke"
+            self._remember_turn(conv, said, joke)
+            yield _say(joke)
+            return
+        _last_route[conv] = ("message" if "whatsapp_message" in tools
+                             else "files" if tools & _FILE_TOOLS else "instant")
+        registry, replies, opened = None, [], ""
+        for call in calls:
+            # "Open Notes and type hello": the typing belongs in the app just opened.
+            if call["tool"] in _SCREEN_TOOLS and opened and "app" not in call["args"]:
+                call = {"tool": call["tool"], "args": {**call["args"], "app": opened}}
+            if local := _LOCAL_TOOLS.get(call["tool"]):
+                payload = await asyncio.to_thread(local, **call["args"])
+                result = {"success": payload.get("success"), "result": payload, "error": payload.get("error")}
+            else:
+                registry = registry or self.registry_factory()
+                result = await registry.execute_async(call["tool"], call["args"])
             payload = result.get("result")
             ok = bool(result.get("success")) and not (isinstance(payload, dict) and payload.get("success") is False)
             yield {"type": "tool", "tool": call["tool"], "args": call["args"], "ok": ok}
             reply = describe_result(call["tool"], call["args"], result)
+            details = payload if isinstance(payload, dict) else {}
+            if call["tool"] in ("open_application", "quit_application"):
+                _last_app[conv] = call["args"]["name"]
+                opened = call["args"]["name"] if ok and call["tool"] == "open_application" else ""
+            if details.get("missing"):
+                _missing_app[conv] = (details["missing"], details.get("website"))
+            if details.get("requires_confirmation"):
+                replies.append(self._ask(conv, details["action"], reply))
+                self._remember_turn(conv, said, " ".join(replies))
+                yield _say(replies[-1])
+                yield {"type": "approval"}
+                return
             if call["tool"] == "open_application" and ok and call["args"]["name"].lower() not in request.lower():
                 yield {"type": "corrected", "text": f"Heard as {call['args']['name']}"}
             replies.append(reply)
             yield _say(reply)
+            # Later screen steps assume this one worked.
+            if call["tool"] in _SCREEN_TOOLS and not ok:
+                break
         self._remember_turn(conv, said, " ".join(replies))
+
+    def _app_follow_up(self, request: str, conv: str) -> Optional[router.Call]:
+        """Replies that only make sense after an app was just named."""
+        missing = _missing_app.pop(conv, None)
+        if missing:
+            name, website = missing
+            if website and _WEB_YES.fullmatch(request):
+                return {"tool": "open_website", "args": {"url": website}}
+            if _SAYS_INSTALLED.search(request):
+                # Look again rather than argue.
+                router.installed_apps(fresh=True)
+                return {"tool": "open_application", "args": {"name": name}}
+        name = _last_app.get(conv)
+        if name and (found := re.fullmatch(r"(close|quit|exit|open|reopen) (?:it|that|that app|the app)(?: again)?[.! ]*",
+                                           request, re.I)):
+            if found.group(1).lower() in ("close", "quit", "exit"):
+                return {"tool": "quit_application", "args": {"name": name}}
+            if _last_route.get(conv) != "files":
+                return {"tool": "open_application", "args": {"name": name}}
+        return None
+
+    def _ask(self, conv: str, action: Dict[str, Any], why: str, resume: Optional[Dict[str, Any]] = None) -> str:
+        _pending_ui[conv] = {"action": action, "resume": resume, "expires": time.monotonic() + _CONFIRM_SECONDS}
+        return f"{why} Say Jarvis confirm, or cancel."
+
+    async def _confirmed(self, pending: Dict[str, Any], conv: str, said: str) -> AsyncIterator[Event]:
+        """Carry out the one screen action the user has just approved."""
+        yield {"type": "route", "route": "act"}
+        tool, args = pending["action"]["tool"], pending["action"]["args"]
+        result = await asyncio.to_thread(_LOCAL_TOOLS[tool], **args, approved=True)
+        yield {"type": "tool", "tool": tool, "args": args, "ok": bool(result["success"])}
+        reply = result.get("message") or result.get("error") or "Done."
+        self._remember_turn(conv, said, reply)
+        yield _say(reply)
+        resume = pending.get("resume")
+        if resume and result["success"]:
+            resume = {**resume, "done": [*resume["done"], f"pressed {args.get('label') or args.get('keys')} (approved)"]}
+            async for event in self._operate(resume["goal"], conv, resume["goal"], resume=resume):
+                yield event
+
+    async def _operate(self, request: str, conv: str, said: str,
+                       resume: Optional[Dict[str, Any]] = None) -> AsyncIterator[Event]:
+        """A goal needing several visible steps inside an app."""
+        spec = resume or router.operate_request(request, router.match_app)
+        if not spec:
+            async for event in self._act(request, conv, said):
+                yield event
+            return
+        _last_route[conv] = "screen"
+        if not resume:
+            yield {"type": "route", "route": "act"}
+        yield {"type": "status", "text": f"Working in {spec['app'] or 'the app in front'}"}
+        async for event in operate(self.client, spec["goal"], spec["app"], spec.get("done"), spec.get("remaining")):
+            if event["type"] == "step":
+                yield {"type": "status", "text": event["text"]}
+                continue
+            _last_app[conv] = event["app"] or spec["app"]
+            if event["type"] == "confirm":
+                reply = self._ask(conv, event["action"], event["message"],
+                                  {key: event[key] for key in ("goal", "app", "done", "remaining")})
+                self._remember_turn(conv, said, reply)
+                yield _say(reply)
+                yield {"type": "approval"}
+                return
+            yield {"type": "tool", "tool": "operate_app", "args": {"app": event["app"]}, "ok": event["ok"]}
+            self._remember_turn(conv, said, event["message"])
+            yield _say(event["message"])
+
+    async def _compose(self, request: str, conv: str, said: str) -> AsyncIterator[Event]:
+        """Have the model write something, then save it as a new file."""
+        yield {"type": "route", "route": "act"}
+        spec = router.compose_request(request)
+        if not spec:
+            async for event in self._act(request, conv, said):
+                yield event
+            return
+        yield {"type": "status", "text": f"Writing {spec['name']}"}
+        messages = [
+            {"role": "system", "content": "You write the contents of a file. Reply with only the file's "
+                                          "content: no introduction, no explanation and no Markdown fences."},
+            {"role": "user", "content": request},
+        ]
+        pieces = [piece async for piece in self.client.stream_chat(messages, options={"num_predict": 900})]
+        content = "".join(pieces).split("</think>")[-1].strip()
+        content = re.sub(r"^```[\w+-]*\n|\n?```$", "", content).strip()
+        if not content:
+            result = {"success": False, "error": "I had nothing to write."}
+        else:
+            result = await asyncio.to_thread(files.create_file, spec["name"], content, spec["folder"])
+        _last_route[conv] = "files"
+        yield {"type": "tool", "tool": "create_file", "args": {"name": spec["name"], "folder": spec["folder"]},
+               "ok": bool(result["success"])}
+        reply = (f"{result['message']} Say open it to read it." if result["success"]
+                 else f"I could not save that, {settings.user_title}. {result['error']}")
+        self._remember_turn(conv, said, reply)
+        yield _say(reply)
+
+    async def _decide(self, request: str, conv: str) -> router.Task:
+        """Ask the model what kind of request the rules could not place."""
+        try:
+            data = await self.client.chat_json(
+                router.route_messages(request, self.context), router.ROUTE_SCHEMA,
+                options={"num_predict": 20})
+            kind = data.get("type")
+        except Exception:
+            logger.warning("Could not decide on a route", exc_info=True)
+            kind = None
+        factual = router.is_factual(request)
+        if kind not in ("search", "chat", "act", "news", "weather"):
+            kind = "search" if factual else "chat"
+        # A factual question must be looked up, not answered from stale memory.
+        if kind in ("chat", "act") and factual:
+            kind = "search"
+        if kind == "search" and self.context:
+            return router.Task("search", await self._standalone(request, conv))
+        return router.Task(kind, request)
 
     async def _plan(self, request: str, conv: str) -> List[router.Task]:
         today = datetime.now().strftime("%A %d %B %Y")
         try:
             data = await self.client.chat_json(
-                router.plan_messages(request, self._history(conv), today), router.PLAN_SCHEMA,
+                router.plan_messages(request, self.context, today), router.PLAN_SCHEMA,
                 options={"num_predict": 250})
         except Exception:
             logger.warning("Planning failed; treating the request as one task", exc_info=True)
@@ -210,8 +532,8 @@ class Brain:
         """Rewrite a follow-up such as "how old is he?" so it can be searched."""
         try:
             data = await self.client.chat_json(
-                router.rewrite_messages(request, self._history(conv)), router.REWRITE_SCHEMA,
-                options={"num_predict": 80})
+                router.rewrite_messages(request, self.context), router.REWRITE_SCHEMA,
+                options={"num_predict": 140})
             return str(data.get("question") or "").strip()[:300] or request
         except Exception:
             logger.warning("Could not rewrite a follow-up question", exc_info=True)
@@ -220,28 +542,53 @@ class Brain:
     async def _stream_model(self, messages: List[Dict[str, Any]], conv: str, said: str,
                             num_predict: int) -> AsyncIterator[Event]:
         spoken: List[str] = []
+        finished = False
         try:
             async for piece in self.client.stream_chat(messages, options={"num_predict": num_predict}):
                 spoken.append(piece)
                 yield {"type": "delta", "text": piece}
+            finished = True
             yield {"type": "delta", "text": " "}
         finally:
             # Keep what was said even if the user interrupted.
+            if not finished and spoken:
+                _unfinished[conv] = (messages, "".join(spoken))
             self._remember_turn(conv, said, "".join(spoken))
+
+    async def _resume(self, conv: str, said: str, heard: Optional[str]) -> AsyncIterator[Event]:
+        """Carry on with a reply that was interrupted. No tools are involved."""
+        yield {"type": "route", "route": "resume"}
+        held = _unfinished.pop(conv, None)
+        if held:
+            messages, partial = held
+            partial = heard or partial
+        else:
+            history = self._history(conv)
+            if len(history) < 2:
+                yield _say(f"There is nothing for me to continue, {settings.user_title}.")
+                return
+            messages = [{"role": "system", "content": build_chat_prompt(self.facts)}, history[-2]]
+            partial = heard or history[-1]["content"]
+        prompt = [*messages, {"role": "assistant", "content": partial},
+                  {"role": "user", "content": "You were interrupted. Continue from exactly where you "
+                                              "stopped, without repeating anything or commenting on it."}]
+        async for event in self._stream_model(prompt, conv, said, 300):
+            yield event
 
     async def _chat(self, request: str, conv: str, said: str) -> AsyncIterator[Event]:
         yield {"type": "route", "route": "chat"}
         _last_route[conv] = "chat"
         messages = [{"role": "system", "content": build_chat_prompt(self.facts)},
-                    *self._history(conv), {"role": "user", "content": request}]
+                    *self.context, {"role": "user", "content": request}]
         async for event in self._stream_model(messages, conv, said, 350):
             yield event
 
     async def _search(self, request: str, conv: str, said: str) -> AsyncIterator[Event]:
         yield {"type": "route", "route": "search"}
         _last_route[conv] = "search"
-        query = re.sub(r"^(?:search(?: the web| online)?(?: for)?|look up|google|find out)\s+", "",
-                       request, flags=re.I).rstrip("?.! ") or request
+        query = re.sub(r"^(?:search(?: the web| online)?(?: for)?|look up|google|find out|(?:tell|give) me "
+                       r"(?:(?:something|everything|more|a bit|information|details) )?(?:about|on))\s+", "",
+                       router.plain_question(request), flags=re.I).rstrip("?.! ") or request
         yield {"type": "status", "text": f"Searching: {query}"}
         evidence, sources = await web.gather([query])
         if not evidence:
@@ -253,7 +600,7 @@ class Brain:
         yield {"type": "status", "text": f"Reading {len(sources)} sources"}
         messages = [
             {"role": "system", "content": build_research_prompt()},
-            {"role": "user", "content": f"Web excerpts:\n<excerpts>\n{evidence}\n</excerpts>\n\nQuestion: {request}"},
+            {"role": "user", "content": f"<web_results>\n{evidence}\n</web_results>\n\nQuestion: {request}"},
         ]
         async for event in self._stream_model(messages, conv, said, 260):
             yield event
@@ -308,12 +655,15 @@ class Brain:
         yield {"type": "route", "route": "act"}
         _last_route[conv] = "act"
         yield {"type": "status", "text": "Working on it"}
+        turns = sum(1 for m in self.context if m["role"] == "user")
         runtime = self.runtime_factory(client=self.client, registry=self.registry_factory(),
-                                       max_rounds=8, system_prompt=self.system_prompt)
+                                       max_rounds=8, system_prompt=self.system_prompt,
+                                       max_history_turns=turns)
         run = asyncio.create_task(runtime.run(request, conversation_id=conv))
         _running_actions.add(run)
         run.add_done_callback(_running_actions.discard)
         result = await asyncio.shield(run)
+        _topic_turns[conv] = _topic_turns.get(conv, 0) + 1
         needs_approval = result.status.startswith(("waiting_for_approval", "awaiting_approval"))
         for record in result.tool_records:
             payload = record.result.get("result")

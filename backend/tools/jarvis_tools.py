@@ -20,9 +20,11 @@ from storage.reminders import default_reminder_storage
 from tools.browser import open_website
 from tools.music import pause_music, play_music, stop_music
 from tools.computer import (
-    change_volume, create_note, find_files, list_running_apps, media_control,
+    change_volume, create_note, list_running_apps, media_control,
     open_folder, quit_application, set_dark_mode, type_text,
 )
+from tools.files import create_file, create_folder, open_file, search_files
+from tools.messaging import whatsapp_message
 from tools.vision import look_at_screen, look_through_camera
 from tools.system import get_system_status, lock_screen, open_application, set_volume
 
@@ -160,12 +162,36 @@ class FolderArgs(_Args):
 
 
 class FindArgs(_Args):
+    query: str = Field("", max_length=100)
+    kind: str = Field("", max_length=20)
+    folder: str = Field("", max_length=20)
+    when: str = Field("", max_length=10)
+
+
+class CreateFileArgs(_Args):
+    name: str = Field(..., min_length=1, max_length=100)
+    content: str = Field("", max_length=20000)
+    folder: str = Field("desktop", max_length=20)
+
+
+class CreateFolderArgs(_Args):
+    name: str = Field(..., min_length=1, max_length=100)
+    folder: str = Field("desktop", max_length=20)
+
+
+class OpenFileArgs(_Args):
     query: str = Field(..., min_length=2, max_length=100)
+    folder: str = Field("", max_length=20)
 
 
 class TypeArgs(_Args):
     text: str = Field(..., min_length=1, max_length=500)
     app: str = Field(..., min_length=1, max_length=64)
+
+
+class MessageArgs(_Args):
+    contact: str = Field(..., min_length=1, max_length=60)
+    message: str = Field(..., min_length=1, max_length=1000)
 
 
 class LookArgs(_Args):
@@ -223,13 +249,39 @@ def register_jarvis_tools(registry: ToolRegistry) -> ToolRegistry:
          schema("enabled", "boolean", "true for dark"), set_dark_mode, DarkArgs, safe),
         ("open_folder", "Open Downloads, Documents, Desktop or Pictures.",
          schema("name", "string", "Folder name"), open_folder, FolderArgs, safe),
-        ("find_files", "Find files on this Mac by name.",
-         schema("query", "string", "Part of the file name"), find_files, FindArgs, read),
+        ("search_files", "Find files on this Mac by name, contents, type, folder or age.",
+         {"type": "object", "properties": {
+             "query": {"type": "string", "description": "Words in the file name"},
+             "kind": {"type": "string", "description": "pdf, image, video, audio, document, spreadsheet, presentation or folder"},
+             "folder": {"type": "string", "description": "desktop, documents or downloads"},
+             "when": {"type": "string", "description": "today, yesterday, week, month or recent"}},
+          "required": []}, search_files, FindArgs, read),
+        ("open_file", "Find a file by name and open the newest match.",
+         schema("query", "string", "Words in the file name"), open_file, OpenFileArgs, safe),
+        ("create_file", "Create a new text or code file on the Desktop, in Documents or Downloads.",
+         {"type": "object", "properties": {
+             "name": {"type": "string", "description": "File name, such as notes.txt"},
+             "content": {"type": "string", "description": "Text to put in it"},
+             "folder": {"type": "string", "description": "desktop, documents or downloads"}},
+          "required": ["name"]}, create_file, CreateFileArgs, RetrySafety.NON_IDEMPOTENT),
+        ("create_folder", "Create a new folder on the Desktop, in Documents or Downloads.",
+         {"type": "object", "properties": {
+             "name": {"type": "string", "description": "Folder name"},
+             "folder": {"type": "string", "description": "desktop, documents or downloads"}},
+          "required": ["name"]}, create_folder, CreateFolderArgs, RetrySafety.NON_IDEMPOTENT),
         ("type_text", "Type text into an app, only when the user asks. Does not press Return.",
          {"type": "object", "properties": {
              "text": {"type": "string", "description": "Exact text to type"},
              "app": {"type": "string", "description": "App to type into"}}, "required": ["text", "app"]},
          type_text, TypeArgs, RetrySafety.NON_IDEMPOTENT),
+        ("whatsapp_message",
+         "Write a WhatsApp message to a contact. Use for anything on WhatsApp, never the browser. "
+         "It only drafts: the user presses send.",
+         {"type": "object", "properties": {
+             "contact": {"type": "string", "description": "Contact name"},
+             "message": {"type": "string", "description": "Message text"}},
+          "required": ["contact", "message"]},
+         whatsapp_message, MessageArgs, RetrySafety.NON_IDEMPOTENT),
         ("run_protocol", f"Run a named multi-step protocol. Available: {protocol_names}.",
          schema("name", "string", "Protocol name"), run_protocol, ProtocolArgs, safe),
         ("remember", "Save a lasting fact about the user when asked to remember it.",
