@@ -552,7 +552,7 @@ class LangGraphAgentRuntime:
         if self.system_prompt:
             messages.append({"role": "system", "content": self.system_prompt})
 
-        if conversation_id:
+        if conversation_id and self.max_history_turns > 0:
             history_msgs = self.storage.get_bounded_history(
                 conversation_id=conversation_id,
                 max_turns=self.max_history_turns,

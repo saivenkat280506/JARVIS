@@ -68,6 +68,13 @@ test("transcripts are interpreted safely", () => {
 
 const { isEcho, isStopPhrase, isUnfinished, SentenceChunker } = createRequire(import.meta.url)("../frontend/vad.js");
 
+test("stray single words are ignored unless they answer a question", () => {
+  assert.equal(interpret("Tool.").type, "ignore");
+  assert.equal(interpret("Hyderabad", { expectingAnswer: true }).type, "command");
+  assert.equal(interpret("Pause.").type, "command");
+  assert.equal(interpret("Jarvis, Spotify").type, "command");
+});
+
 test("our own voice is recognised as echo", () => {
   const said = "The president of the United States is Donald Trump.";
   assert.equal(isEcho("president of the United States", said), true);
@@ -93,4 +100,26 @@ test("detector reports the end of a sound even when too short to keep", () => {
   let ended = null;
   for (let t = 0; t < 1200 && !ended; t += 20) { const r = d.push(frame(0.001)); if (r.ended) ended = r; }
   assert.ok(ended && ended.phrase === null);
+});
+
+const { stripInterruption, isResume } = createRequire(import.meta.url)("../frontend/vad.js");
+
+test("a new question that reuses common words is not mistaken for echo", () => {
+  const said = "The sky is blue because the air scatters the light of the sun. What a sight it is.";
+  assert.equal(isEcho("what is the time", said), false);
+  assert.equal(isEcho("is the light of the sun", said), true);
+  assert.equal(isEcho("scatters", said), true);
+});
+
+test("interrupting words are separated from the request", () => {
+  assert.equal(stripInterruption("Stop. What's the weather?"), "What's the weather?");
+  assert.equal(stripInterruption("Okay wait, actually, open notes"), "Open notes");
+  assert.equal(stripInterruption("hold on what time is it"), "What time is it");
+  assert.equal(stripInterruption("Stop the music"), "Stop the music");
+  assert.equal(stripInterruption("Stop."), "Stop.");
+  for (const phrase of ["Okay, stop.", "No no, wait wait", "Stop stop"]) assert.equal(isStopPhrase(phrase), true, phrase);
+  assert.equal(isStopPhrase("stop the timer"), false);
+  assert.equal(isResume("Okay, continue."), true);
+  assert.equal(isResume("go on"), true);
+  assert.equal(isResume("resume the music"), false);
 });

@@ -146,17 +146,29 @@
   const AFFIRMATIVE = /^(yes|yeah|yep|sure|ok|okay|confirm|confirmed|proceed|approve|approved|go ahead|do it)\b/i;
   const SLEEP = /^(stop listening|go to sleep|voice mode off|turn off voice mode)[\s.!]*$/i;
 
+  // Single words that mean something on their own. Others are usually a stray
+  // fragment ("Tool.") caught from the room.
+  const LONE_COMMANDS = new Set(("yes no yeah yep nope okay ok sure confirm cancel mute unmute louder quieter pause "
+    + "resume stop quiet play next skip previous hello hi hey thanks help time date news weather battery status "
+    + "continue why how when where who what really repeat again jarvis").split(" "));
+  const isFragment = (text) => {
+    const found = words(text);
+    return found.length === 1 && !LONE_COMMANDS.has(found[0]);
+  };
+
   /**
    * Decide what to do with a transcript.
    * Returns {type: "ignore" | "name" | "sleep" | "confirm-needs-name" | "command", text}.
    */
-  function interpret(heard, { requireName = false, expectingCommand = false, needsApproval = false } = {}) {
+  function interpret(heard, { requireName = false, expectingCommand = false, needsApproval = false, expectingAnswer = false } = {}) {
     const text = (heard || "").trim();
     const named = afterWakeWord(text);
     if (named === "") return { type: "name", text: "" };
     if (named === null && NOISE_TEXT.test(text)) return { type: "ignore", text };
     if (named === null && requireName && !expectingCommand) return { type: "ignore", text };
     const command = named ?? text;
+    // A lone unknown word is accepted only as the answer to a question.
+    if (named === null && !expectingCommand && !expectingAnswer && isFragment(command)) return { type: "ignore", text };
     if (SLEEP.test(command)) return { type: "sleep", text: command };
     // Background chatter must never approve a consequential action.
     if (needsApproval && named === null && AFFIRMATIVE.test(command)) return { type: "confirm-needs-name", text: command };
@@ -165,16 +177,35 @@
 
   const words = (text) => (String(text || "").toLowerCase().match(/[a-z0-9']+/g) || []);
 
-  /** True when a transcript is most likely the microphone hearing JARVIS itself. */
+  const pairs = (list) => list.slice(1).map((word, i) => `${list[i]} ${word}`);
+
+  /**
+   * True when a transcript is most likely the microphone hearing JARVIS itself.
+   * Word order matters: a new question often reuses the same common words.
+   */
   function isEcho(heard, spoken) {
     const mine = words(heard);
     if (!mine.length) return false;
-    const said = new Set(words(spoken));
-    return mine.filter((w) => said.has(w)).length / mine.length >= 0.65;
+    const said = words(spoken);
+    if (mine.length === 1) return said.includes(mine[0]);
+    const saidPairs = new Set(pairs(said));
+    const myPairs = pairs(mine);
+    return myPairs.filter((p) => saidPairs.has(p)).length / myPairs.length >= 0.5;
   }
 
-  const STOP = /^(stop|stop it|stop talking|quiet|be quiet|shut up|enough|that's enough|wait|hold on|never ?mind)[\s.!,]*$/i;
+  const STOP = /^(?:(?:okay|ok|no|hey|please)[\s,.!]+)*(?:(?:stop(?: it| talking)?|quiet|be quiet|shut up|enough|that's enough|wait|hold on|never ?mind)(?:[\s,.!]+|$))+(?:please|jarvis)?[\s,.!]*$/i;
   const isStopPhrase = (text) => STOP.test(String(text || "").trim());
+
+  // "Stop, what's the weather?" is an interruption followed by the real request.
+  const LEAD_IN = /^(?:(?:(?:okay|ok|no|hey)[\s,.!]+)*(?:stop(?: talking)?|wait(?: a (?:second|minute))?|hold on|one (?:second|moment)|excuse me|sorry|actually)(?:\s*[,.!]+\s*(?=\S)|\s+(?=(?:what|who|how|when|where|why|tell|can|could|search|is|are|do|does|i)\b)))+/i;
+  function stripInterruption(text) {
+    const original = String(text || "").trim();
+    const rest = original.replace(LEAD_IN, "");
+    return rest && rest !== original ? rest[0].toUpperCase() + rest.slice(1) : original;
+  }
+
+  const isResume = (text) =>
+    /^(?:(?:okay|ok|yes|now)[\s,]+)?(?:please )?(?:continue|carry on|go on|keep going|resume|as you were saying|you were saying|finish (?:that|it|what you were saying))(?: please)?[.!? ]*$/i.test(String(text || "").trim());
 
   /** A sentence left hanging ("open notes and...") deserves a longer pause. */
   const isUnfinished = (text) =>
@@ -223,7 +254,7 @@
     }
   }
 
-  const api = { VoiceDetector, encodeWav, afterWakeWord, interpret, rms, isEcho, isStopPhrase, isUnfinished, SentenceChunker };
+  const api = { VoiceDetector, encodeWav, afterWakeWord, interpret, rms, isEcho, isStopPhrase, isUnfinished, stripInterruption, isResume, SentenceChunker };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   else root.JarvisVAD = api;
 })(this);

@@ -13,11 +13,17 @@ from pathlib import Path
 from typing import Any, Optional
 
 from langgraph.checkpoint.base import BaseCheckpointSaver
+from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 
 from config.settings import settings
 
 logger = logging.getLogger(__name__)
+
+# Application types that may be rebuilt from a saved checkpoint, besides LangGraph's
+# built-in safe ones. Anything else in the database stays plain data, so a tampered
+# file cannot make JARVIS construct arbitrary classes.
+ALLOWED_CHECKPOINT_TYPES = [("agent.runtime", "ToolExecutionRecord")]
 
 
 class CheckpointStorage:
@@ -92,6 +98,7 @@ class CheckpointStorage:
             self.db_path.parent.mkdir(parents=True, exist_ok=True)
             self._cm = AsyncSqliteSaver.from_conn_string(str(self.db_path))
             self._saver = await self._cm.__aenter__()
+            self._saver.serde = JsonPlusSerializer(allowed_msgpack_modules=ALLOWED_CHECKPOINT_TYPES)
             await self._saver.setup()
             self._loop = loop
             self._is_closed = False

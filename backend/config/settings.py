@@ -134,6 +134,11 @@ class Settings(BaseSettings):
     # Audio & Voice Settings
     sample_rate: int = Field(default=24000, alias="SAMPLE_RATE")
     stt_model_name: str = Field(default="base.en", alias="STT_MODEL_NAME")
+    stt_final_model: str = Field(
+        default="small.en",
+        alias="STT_FINAL_MODEL",
+        description="Model for the finished sentence in the app; the faster one drives live captions",
+    )
     stt_device: str = Field(default="cpu", alias="STT_DEVICE")
     stt_compute_type: str = Field(default="int8", alias="STT_COMPUTE_TYPE")
     stt_sample_rate: int = Field(default=16000, alias="STT_SAMPLE_RATE")

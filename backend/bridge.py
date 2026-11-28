@@ -41,12 +41,14 @@ from agent.runtime import AgentRuntime, create_agent_runtime
 from agent.tool_registry import create_default_registry
 from agent.brain import Brain
 from agent.persona import build_greeting, build_system_prompt
+from tools import hands
 from security.approval import default_approval_manager
 from scheduler.reminder_scheduler import ReminderScheduler
 from scheduler.notifications import DefaultNotificationChannel
 from storage.memory import default_memory_store
 from tools.jarvis_tools import load_protocols, register_jarvis_tools
 from tools.system import get_system_status
+from tools.messaging import saved_contacts
 from tools.music import default_music_controller
 from storage import (
     default_conversation_storage,
@@ -67,6 +69,10 @@ _ollama_state = "starting"
 _ollama_error: Optional[str] = None
 _stt_engine: Optional[Any] = None
 _stt_load_lock: asyncio.Lock = asyncio.Lock()
+_stt_partial_engine: Optional[Any] = None
+_stt_partial_lock: asyncio.Lock = asyncio.Lock()
+# Words the recogniser tends to swap for everyday ones ("Claude" for "cloud").
+_COMMON_TERMS = ["Claude", "ChatGPT", "Gemini", "Ollama", "Elon Musk", "LLM tokens", "WhatsApp", "YouTube"]
 _tts_load_lock: asyncio.Lock = asyncio.Lock()
 
 
@@ -217,6 +223,8 @@ async def lifespan(app: FastAPI):
     scheduler.start()
     parent = os.environ.get("JARVIS_PARENT_PID", "")
     watchdog = asyncio.create_task(_exit_when_orphaned(int(parent))) if parent.isdigit() else None
+    # Under the desktop app, build the screen helper now so the first click is quick.
+    helper_build = asyncio.create_task(asyncio.to_thread(hands.warm_up)) if parent.isdigit() else None
     try:
         yield
     finally:
@@ -366,9 +374,10 @@ def _speech_vocabulary() -> str:
         words += (settings.data_dir / "vocabulary.txt").read_text(encoding="utf-8").split("\n")
     except OSError:
         pass
+    words += [name.title() for name in saved_contacts()]
     unique = list(dict.fromkeys(w.strip() for w in words if w.strip()))[:25]
-    hint = "Commands for JARVIS, a desktop assistant."
-    return f"{hint} {', '.join(unique)}." if unique else hint
+    terms = list(dict.fromkeys(_COMMON_TERMS + unique))
+    return f"Commands for JARVIS, a desktop assistant. Topics include {', '.join(terms)}."
 
 
 @app.post("/api/voice/tts_stream")
@@ -412,9 +421,13 @@ async def stream_voice(request: SpeakRequest):
 
 
 @app.post("/api/voice/transcribe")
-async def transcribe_voice(request: Request):
-    """Decode a browser-recorded audio clip and transcribe it with local Whisper."""
-    global _stt_engine
+async def transcribe_voice(request: Request, partial: bool = False):
+    """Decode a browser-recorded audio clip and transcribe it with local Whisper.
+
+    Live captions (partial=true) use the fast model; finished sentences use the
+    more accurate one, each behind its own lock so captions never delay a command.
+    """
+    global _stt_engine, _stt_partial_engine
     body = await request.body()
     if not body or len(body) > 25 * 1024 * 1024:
         raise HTTPException(status_code=400, detail="Audio is empty or exceeds the 25 MB limit.")
@@ -430,14 +443,26 @@ async def transcribe_voice(request: Request):
         if not chunks:
             raise ValueError("No audio samples were found in the recording.")
         samples = __import__("numpy").concatenate(chunks).astype("float32")
-        async with _stt_load_lock:
-            if _stt_engine is None:
+        async with _stt_partial_lock if partial else _stt_load_lock:
+            engine = _stt_partial_engine if partial else _stt_engine
+            if engine is None:
                 from voice.stt import SpeechToTextEngine
-                _stt_engine = SpeechToTextEngine()
-            _stt_engine.initial_prompt = _speech_vocabulary()
-            result = await asyncio.to_thread(_stt_engine.transcribe_audio, samples, settings.stt_sample_rate)
+                engine = SpeechToTextEngine(
+                    model_name=settings.stt_model_name if partial else settings.stt_final_model)
+                if partial:
+                    _stt_partial_engine = engine
+                else:
+                    _stt_engine = engine
+            engine.initial_prompt = _speech_vocabulary()
+            result = await asyncio.to_thread(engine.transcribe_audio, samples, settings.stt_sample_rate)
         if result.error:
             raise RuntimeError(result.error)
+        if not partial:
+            # Sound levels and confidence only, never the words: enough to diagnose poor recognition.
+            logger.info("STT heard %.1fs level=%.4f peak=%.2f confidence=%s words=%d in %.0f ms",
+                        result.audio_duration_sec, float((samples ** 2).mean() ** 0.5),
+                        float(abs(samples).max()), getattr(result, "confidence", None), len(result.text.split()),
+                        result.latency_sec * 1000)
         return {"text": result.text, "duration_sec": result.audio_duration_sec,
                 "latency_ms": round(result.latency_sec * 1000, 1), "is_empty": result.is_empty}
     except HTTPException:
@@ -736,8 +761,13 @@ async def _prime_agent_prompt() -> None:
         await client.close()
 
 
+class StreamRequest(ChatRequest):
+    # Set when the user cut the previous reply off: the part they actually heard.
+    heard: Optional[str] = Field(default=None, max_length=4000)
+
+
 @app.post("/api/chat/stream")
-async def stream_chat(request: ChatRequest):
+async def stream_chat(request: StreamRequest):
     """One turn as newline-delimited JSON events, so replies start immediately."""
     if _ollama_state != "ready":
         raise HTTPException(status_code=503, detail=f"The local model is {_ollama_state}. Please wait.")
@@ -764,7 +794,7 @@ async def stream_chat(request: ChatRequest):
                 approvals=default_approval_manager, facts=facts,
                 protocols=sorted(load_protocols()), system_prompt=build_system_prompt(facts),
             )
-            async for event in brain.respond(message, conv_id):
+            async for event in brain.respond(message, conv_id, heard=request.heard):
                 if first is None and event.get("type") == "delta":
                     first = (time.perf_counter() - started) * 1000.0
                 yield json.dumps(event, default=str) + "\n"

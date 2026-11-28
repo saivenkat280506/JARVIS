@@ -10,6 +10,7 @@
       this.queue = [];
       this.sources = new Set();
       this.spoken = [];
+      this.timeline = [];
       this.waiters = [];
       this.generation = 0;
       this.nextTime = 0;
@@ -66,6 +67,7 @@
 
     settle() {
       if (this.active) return;
+      this.timeline = [];
       this.endedAt = Date.now();
       this.waiters.splice(0).forEach((resolve) => resolve());
     }
@@ -77,8 +79,13 @@
       while (this.queue.length && generation === this.generation) {
         const text = this.queue.shift();
         this.spoken.push({ text, at: Date.now() });
+        // Where this sentence starts and ends on the audio clock.
+        const entry = { text, start: Infinity, end: Infinity };
+        this.timeline.push(entry);
+        this.current = entry;
         try {
           await this.play(text, generation);
+          if (generation === this.generation) entry.end = this.nextTime;
         } catch (error) {
           if (generation === this.generation) this.onerror?.(error);
         }
@@ -140,6 +147,7 @@
       source.buffer = buffer;
       source.connect(this.analyser);
       const at = Math.max(this.ctx.currentTime + 0.04, this.nextTime);
+      if (this.current) this.current.start = Math.min(this.current.start, at);
       source.start(at);
       this.nextTime = at + buffer.duration;
       this.sources.add(source);
@@ -161,7 +169,18 @@
       this.ctx?.resume();
     }
 
+    /** Sentences already heard (at least in part) and those still to be finished. */
+    progress() {
+      const now = this.ctx?.currentTime ?? 0;
+      return {
+        heard: this.timeline.filter((e) => e.start < now).map((e) => e.text).join(" "),
+        leftover: [...this.timeline.filter((e) => e.end > now).map((e) => e.text), ...this.queue],
+      };
+    }
+
     stop() {
+      const progress = this.progress();
+      this.timeline = [];
       this.generation++;
       this.abort?.abort();
       this.queue = [];
@@ -176,6 +195,7 @@
       this.fallback = false;
       this.resume();
       this.settle();
+      return progress;
     }
   }
 
