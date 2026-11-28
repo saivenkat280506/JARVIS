@@ -1,0 +1,35 @@
+/* JARVIS HUD layer */
+.hud-strip { display: grid; grid-template-columns: 1.4fr repeat(4, 1fr); gap: 8px; margin-top: 10px; font-family: var(--font-mono); }
+.hud-clock span { display: block; font-size: 20px; line-height: 1.1; color: var(--primary); text-shadow: 0 0 10px var(--primary); }
+.hud-clock small, .hud-gauge span { font-size: 9px; letter-spacing: 0.1em; color: var(--muted-foreground); }
+.hud-gauge { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; align-content: flex-end; }
+.hud-gauge b { font-size: 11px; font-weight: 500; }
+.hud-gauge i { width: 100%; height: 3px; margin-top: 3px; background: linear-gradient(90deg, var(--primary) var(--fill, 0%), var(--instrument-line) var(--fill, 0%)); }
+.hud-gauge.alert b { color: var(--destructive); }
+.hud-gauge.alert i { background: linear-gradient(90deg, var(--destructive) var(--fill, 0%), var(--instrument-line) var(--fill, 0%)); }
+
+.activity-feed { list-style: none; height: 50px; flex-shrink: 0; overflow: hidden; font: 10px/16px var(--font-mono); color: var(--instrument-cyan); }
+.activity-feed li { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; animation: fadeIn 0.3s ease-out; }
+.activity-feed li + li { opacity: 0.6; }
+.activity-feed li.fail { color: var(--destructive); }
+
+/* Leave room for the strip and feed */
+.reactor { width: min(100%, calc(100dvh - 350px), 440px); filter: drop-shadow(0 0 calc(6px + var(--mic-level, 0) * 28px) oklch(77% 0.1 207 / 0.45)); transition: filter 0.1s linear; }
+.reactor::after { content: ""; position: absolute; inset: 38%; border-radius: 50%; pointer-events: none; background: radial-gradient(circle, oklch(85% 0.12 207 / 0.22), transparent 70%); transform: scale(calc(1 + var(--mic-level, 0) * 0.7)); transition: transform 0.1s linear; }
+.reactor-speaking::after, .reactor-thinking::after { animation: orb-breathe 0.7s ease-in-out infinite alternate; }
+
+.wake-btn { height: 40px; padding: 0 12px; border-radius: 12px; border: 1px solid var(--input); background: transparent; color: var(--muted-foreground); font: 10px var(--font-mono); letter-spacing: 0.08em; cursor: pointer; }
+.wake-btn.on { color: var(--primary); border-color: var(--primary); box-shadow: 0 0 14px oklch(77% 0.1 207 / 0.4); }
+
+.protocol-bar { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 9px; }
+.protocol-bar button { border: 1px solid var(--border); background: oklch(77% 0.1 207 / 0.07); color: var(--instrument-cyan); border-radius: 4px; padding: 4px 9px; font: 10px var(--font-mono); letter-spacing: 0.08em; text-transform: uppercase; cursor: pointer; }
+.protocol-bar button:hover { border-color: var(--primary); color: var(--primary); }
+
+.boot { position: fixed; inset: 0; z-index: 100; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 18px; background: oklch(11% 0.015 230); cursor: pointer; transition: opacity 0.6s ease, visibility 0.6s; }
+.boot.done { opacity: 0; visibility: hidden; pointer-events: none; }
+.boot-core { width: 130px; height: 130px; border-radius: 50%; border: 8px dashed var(--primary); box-shadow: 0 0 40px var(--primary), inset 0 0 40px var(--primary); animation: spin 5s linear infinite; }
+.boot-title { font: 26px var(--font-display); letter-spacing: 0.35em; color: var(--primary); text-shadow: 0 0 18px var(--primary); }
+.boot ul { list-style: none; height: 100px; font: 11px/20px var(--font-mono); text-align: center; color: var(--instrument-cyan); }
+.boot li { animation: fadeIn 0.3s ease-out; }
+.boot li.fail { color: var(--destructive); }
+.boot small { color: var(--muted-foreground); font-size: 10px; }

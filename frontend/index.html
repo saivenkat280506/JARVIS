@@ -12,6 +12,7 @@
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Barlow:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&family=Michroma&display=swap">
   
   <link rel="stylesheet" href="styles.css">
+  <link rel="stylesheet" href="jarvis.css">
 </head>
 <body>
   <main class="desktop">
@@ -33,6 +34,14 @@
           <header>
             <h1 class="brand">JARVIS</h1>
           </header>
+
+          <div class="hud-strip">
+            <div class="hud-clock"><span id="hud-time">--:--</span><small id="hud-date"></small></div>
+            <div class="hud-gauge" id="gauge-battery"><span>PWR</span><b>--</b><i></i></div>
+            <div class="hud-gauge" id="gauge-cpu"><span>CPU</span><b>--</b><i></i></div>
+            <div class="hud-gauge" id="gauge-memory"><span>MEM</span><b>--</b><i></i></div>
+            <div class="hud-gauge" id="gauge-disk"><span>DISK</span><b>--</b><i></i></div>
+          </div>
 
           <!-- Arc Reactor Telemetry Gauge -->
           <div class="reactor-wrap">
@@ -78,6 +87,8 @@
               </div>
             </div>
           </div>
+
+          <ol id="activity-feed" class="activity-feed" aria-label="Recent actions" aria-live="polite"></ol>
 
           <!-- Bottom Telemetry Grid -->
           <div class="telemetry">
@@ -158,6 +169,8 @@
                   </svg>
                 </div>
               </button>
+              <button id="wake-btn" class="wake-btn" type="button" aria-pressed="false"
+                title="Hands-free: say 'Jarvis' (Cmd+J)">HEY JARVIS: OFF</button>
             </div>
 
             <!-- Clear Chat Action Button -->
@@ -191,6 +204,8 @@
                 Listening for speech…
               </div>
             </div>
+
+            <div id="protocol-bar" class="protocol-bar" aria-label="Quick protocols"></div>
 
             <!-- Message Composer Row -->
             <form id="composer-form" class="composer-form-row">
@@ -231,6 +246,14 @@
     </section>
   </main>
 
+  <div id="boot" class="boot" role="status" aria-label="JARVIS starting">
+    <div class="boot-core"></div>
+    <div class="boot-title">J.A.R.V.I.S.</div>
+    <ul id="boot-log"></ul>
+    <small>Click to skip</small>
+  </div>
+
   <script src="app.js"></script>
+  <script src="jarvis.js"></script>
 </body>
 </html>

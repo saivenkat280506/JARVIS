@@ -123,6 +123,11 @@ def test_production_factory_accepts_dependency_injection(isolated_storage):
     assert runtime.model == "custom-prod-model"
 
 
+@pytest.fixture(autouse=True)
+def model_ready(monkeypatch):
+    monkeypatch.setattr("bridge._ollama_state", "ready")
+
+
 def test_bridge_chat_uses_langgraph_runtime_direct_answer(isolated_storage, monkeypatch):
     """Verify /api/chat executes through LangGraphAgentRuntime and maintains API contract."""
     mock_responses = [
@@ -216,14 +221,14 @@ def test_bridge_chat_runtime_exception_does_not_leak_secrets(monkeypatch):
     payload = {"message": "trigger failure", "conversation_id": "test_err_conv"}
 
     response = client.post("/api/chat", json=payload)
-    assert response.status_code == 200
-    data = response.json()
+    assert response.status_code == 502
+    detail = response.json()["detail"]
 
     # Public response must not leak the secret token, connection URI, or traceback
-    assert "super_secret_token_xyz99" not in data["response"]
-    assert "postgres://" not in data["response"]
-    assert "Traceback" not in data["response"]
-    assert "Agent encountered an execution issue while processing your request." in data["response"]
+    assert "super_secret_token_xyz99" not in response.text
+    assert "postgres://" not in response.text
+    assert "Traceback" not in response.text
+    assert "could not complete that request" in detail
 
 
 @pytest.mark.anyio
