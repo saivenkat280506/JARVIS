@@ -46,7 +46,9 @@ document.addEventListener("DOMContentLoaded", () => {
       speaking: bargeIn ? "SPEAKING · TALK TO INTERRUPT" : "SPEAKING",
     }[next];
     mode = next;
-    const full = requireName && (next === "listening" || next === "hearing") ? `${text} · SAY “JARVIS”` : text;
+    const idle = next === "listening" || next === "hearing";
+    const named = requireName && idle ? `${text} · SAY “JARVIS”` : text;
+    const full = core.computerApp() && next !== "off" ? `${named} · COMPUTER MODE` : named;
     if (document.body.dataset.voice !== next) document.body.dataset.voice = next;
     if (label.textContent !== full) label.textContent = full;
   }
@@ -115,9 +117,13 @@ document.addEventListener("DOMContentLoaded", () => {
     }
     current.lastActivity = Date.now();
     caption(transcript, true);
-    if (talkedOver) core.interrupt();
+    // A step spoken while another is being carried out waits its turn.
+    if (talkedOver && !core.taskRunning() && !core.computerApp()) core.interrupt();
     if (stopping || isStopPhrase(action.text)) {
+      const asking = core.needsApproval();
       core.interrupt();
+      // "Never mind" must also withdraw the action waiting for a yes.
+      if (asking) core.submit(action.text || heard);
       hud.log("INTERRUPTED · listening");
     } else if (action.type === "name") {
       core.speak(`Yes, ${hud.title()}?`);
@@ -176,7 +182,8 @@ document.addEventListener("DOMContentLoaded", () => {
         const busy = core.isBusy();
         if (!busy) current.falseAlarms = 0;
         // Stop listening over a reply that keeps triggering on itself.
-        const mayBarge = bargeIn && current.falseAlarms < 3;
+        // While working on screen he says nothing, so the microphone never needs closing.
+        const mayBarge = core.taskRunning() || (bargeIn && current.falseAlarms < 3);
         if (!core.isConnected() || (busy && !mayBarge && !current.talkedOver)) current.deafUntil = now + ECHO_COOLDOWN_MS;
         if (!detector.speaking && now < current.deafUntil) {
           detector.reset();

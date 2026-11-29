@@ -188,7 +188,7 @@ async def operate(client: Any, goal: str, app: str, done: Optional[List[str]] = 
                 yield finished(f"I cannot see {step.get('target') or 'that'} in {app}, so I stopped there.")
                 return
             name = item.get("label") or "the text area"
-            risk = hands.risk_of(app, name)
+            risk = await asyncio.to_thread(hands.risk_of, app, name)
             if risk == "refuse":
                 yield finished(f"I leave sending to you: {name} is yours to press.")
                 return
@@ -218,7 +218,8 @@ async def operate(client: Any, goal: str, app: str, done: Optional[List[str]] = 
                            "message": f"Next I would press Return in {app}, which may submit something.",
                            "action": {"tool": "ui_key", "args": {"keys": "return", "app": app}}}
                     return
-            outcome = await asyncio.to_thread(hands.press_keys, key, app)
+            # A search the user asked for has passed the check above, so its Return is wanted.
+            outcome = await asyncio.to_thread(hands.press_keys, key, app, key == "return")
             said = f"pressed {key.replace('cmd+', 'command ')}"
         else:
             yield finished("I could not tell what to do next.")

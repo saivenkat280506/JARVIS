@@ -504,6 +504,7 @@ document.addEventListener("DOMContentLoaded", () => {
   if (clearChatBtn) {
     clearChatBtn.addEventListener("click", async () => {
       interrupt();
+      setMode(false);
       unsaid = null;
       heardBeforeCut = null;
       chatHistory = [];
@@ -553,6 +554,20 @@ document.addEventListener("DOMContentLoaded", () => {
   let currentTurn = null;
   const emit = (name, detail) => window.dispatchEvent(new CustomEvent(name, { detail }));
 
+  // Steps spoken while an earlier one is still being carried out, in order.
+  const waiting = [];
+  // Computer mode: separate spoken steps that build on one another.
+  let computerApp = "";
+  let modeTimer = null;
+
+  function setMode(on, app) {
+    computerApp = on ? app : "";
+    clearTimeout(modeTimer);
+    // The backend lets the mode lapse after three quiet minutes.
+    if (on) modeTimer = setTimeout(() => setMode(false), 180000);
+    emit("jarvis:mode", { on, app });
+  }
+
   // What was left unsaid, and what had been heard, when the user last cut in.
   let unsaid = null;
   let heardBeforeCut = null;
@@ -567,7 +582,8 @@ document.addEventListener("DOMContentLoaded", () => {
   }
 
   /** The user wants JARVIS to stop and listen. */
-  function interrupt() {
+  function interrupt({ keepQueue = false } = {}) {
+    if (!keepQueue) waiting.length = 0;
     const writing = Boolean(currentTurn);
     if (!writing && !player.active) return;
     const { heard, leftover } = halt();
@@ -610,7 +626,24 @@ document.addEventListener("DOMContentLoaded", () => {
 
   async function submitCommand(query) {
     if (!query) return;
-    interrupt();
+    // A step in progress is finished first; only "stop", or a long scroll, gives way.
+    if (currentTurn?.task && !currentTurn.yields && !JarvisVAD.isStopPhrase(query)) {
+      waiting.push(query);
+      commandInput.value = "";
+      sendBtn.disabled = true;
+      window.JarvisHud?.log(`NEXT · ${query.slice(0, 50)}`);
+      return;
+    }
+    if (currentTurn?.yields) {
+      // Anything already waiting was said first, so it goes first.
+      if (waiting.length && !JarvisVAD.isStopPhrase(query)) {
+        waiting.push(query);
+        query = waiting.shift();
+      }
+      currentTurn.wrapUp();
+    }
+    interrupt({ keepQueue: true });
+    if (JarvisVAD.isStopPhrase(query)) waiting.length = 0;
     if (JarvisVAD.isResume(query) && unsaid && Date.now() - unsaid.at < 300000) {
       resumeReply(query);
       return;
@@ -631,9 +664,19 @@ document.addEventListener("DOMContentLoaded", () => {
 
     const controller = new AbortController();
     const turn = {
+      // In computer mode a new turn is presumed to be a step until it proves otherwise,
+      // so the next thing said cannot cut it off in its first moment.
+      task: Boolean(computerApp) && !JarvisVAD.isStopPhrase(query),
+      yields: false,
+      wrapped: false,
+      // A scroll that makes way for the next step has done its job.
+      wrapUp() {
+        this.wrapped = true;
+        if (reply.control?.state === "working") trackControl(reply, { state: "done" });
+      },
       cancel() {
         controller.abort();
-        reply.status = "Interrupted";
+        reply.status = this.wrapped ? "" : "Interrupted";
         reply.streaming = false;
         stopControl(reply);
         paintAgent(reply);
@@ -653,7 +696,8 @@ document.addEventListener("DOMContentLoaded", () => {
           reply.status = "";
         }
         reply.text += event.text;
-        chunker.push(event.text);
+        // Successful computer steps are shown, not spoken, so the microphone stays open.
+        if (!event.quiet) chunker.push(event.text);
       } else if (event.type === "status") {
         reply.status = `${event.text}…`;
         // Say something while a slow lookup runs, as a person would.
@@ -669,11 +713,25 @@ document.addEventListener("DOMContentLoaded", () => {
         reply.tools.push(event);
         emit("jarvis:tools", [event]);
       } else if (event.type === "control") {
+        if (event.state === "start") {
+          turn.task = true;
+          turn.yields = Boolean(event.yields);
+        }
         trackControl(reply, event);
+        // Steps queued behind a failed one assumed it had worked.
+        if (event.state === "stopped" && waiting.length) {
+          window.JarvisHud?.log(`DROPPED ${waiting.length} QUEUED STEP(S)`, false);
+          waiting.length = 0;
+        }
+      } else if (event.type === "route") {
+        if (!["act", "instant"].includes(event.route)) turn.task = false;
+      } else if (event.type === "mode") {
+        setMode(event.continuous, event.app);
       } else if (event.type === "sources") {
         reply.sources = reply.sources.concat(event.items);
       } else if (event.type === "approval") {
         approvalPending = true;
+        waiting.length = 0;      // nothing queued may answer a question it has not heard
       } else if (event.type === "corrected") {
         window.JarvisHud?.log(event.text.toUpperCase());
       }
@@ -725,6 +783,7 @@ document.addEventListener("DOMContentLoaded", () => {
         isProcessing = false;
         updateTelemetryUI();
         sendBtn.disabled = !commandInput.value.trim();
+        if (waiting.length) submitCommand(waiting.shift());
       }
     }
   }
@@ -738,6 +797,9 @@ document.addEventListener("DOMContentLoaded", () => {
     stopSpeech,
     setState,
     isBusy: () => isProcessing || player.active,
+    // True while JARVIS is working on screen, when speech queues instead of interrupting.
+    taskRunning: () => Boolean(currentTurn?.task),
+    computerApp: () => computerApp,
     isSpeaking: () => player.active && !player.paused,
     pauseSpeech: () => player.pause(),
     resumeSpeech: () => player.resume(),

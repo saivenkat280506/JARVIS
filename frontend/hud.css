@@ -81,6 +81,9 @@ body[data-control="working"] .coils path { stroke: var(--control-light); animati
 @keyframes frame-spin { to { --spin: 360deg; } }
 @keyframes frame-breathe { to { opacity: 0.45; } }
 
+/* While computer mode is on, the voice bar wears the cursor's colour */
+.computer-mode .voice-dock { --voice-color: var(--control-light); box-shadow: 0 0 18px color-mix(in srgb, var(--control-light) 30%, transparent); }
+
 /* Task card */
 .control-card {
   --state: var(--control-light); max-width: 460px; margin: 4px 0 10px; overflow: hidden; position: relative;

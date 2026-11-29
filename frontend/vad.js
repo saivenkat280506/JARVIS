@@ -143,6 +143,8 @@
 
   // Phrases Whisper tends to invent from breaths and background noise.
   const NOISE_TEXT = /^(you|thank you|thanks|thanks for watching|bye|uh+|um+|hm+|mm+|ah|oh|huh|mm+[- ]?hm+|mhm+|uh[- ]huh)?[\s.!?,]*$/i;
+  // Anything short that agrees, however it opens: "um yes", "so, go ahead".
+  const AGREEMENT = /\b(yes|yeah|yep|sure|ok(?:ay)?|confirm(?:ed)?|proceed|approved?|go ahead|do it)\b/i;
   const AFFIRMATIVE = /^(yes|yeah|yep|sure|ok|okay|confirm|confirmed|proceed|approve|approved|go ahead|do it)\b/i;
   const SLEEP = /^(stop listening|go to sleep|voice mode off|turn off voice mode)[\s.!]*$/i;
 
@@ -150,7 +152,7 @@
   // fragment ("Tool.") caught from the room.
   const LONE_COMMANDS = new Set(("yes no yeah yep nope okay ok sure confirm cancel mute unmute louder quieter pause "
     + "resume stop quiet play next skip previous hello hi hey thanks help time date news weather battery status "
-    + "continue why how when where who what really repeat again jarvis").split(" "));
+    + "continue why how when where who what really repeat again jarvis scroll enter back refresh halt").split(" "));
   const isFragment = (text) => {
     const found = words(text);
     return found.length === 1 && !LONE_COMMANDS.has(found[0]);
@@ -171,7 +173,8 @@
     if (named === null && !expectingCommand && !expectingAnswer && isFragment(command)) return { type: "ignore", text };
     if (SLEEP.test(command)) return { type: "sleep", text: command };
     // Background chatter must never approve a consequential action.
-    if (needsApproval && named === null && AFFIRMATIVE.test(command)) return { type: "confirm-needs-name", text: command };
+    if (needsApproval && named === null && (AFFIRMATIVE.test(command)
+        || (words(command).length <= 6 && AGREEMENT.test(command)))) return { type: "confirm-needs-name", text: command };
     return { type: "command", text: command };
   }
 
@@ -193,7 +196,7 @@
     return myPairs.filter((p) => saidPairs.has(p)).length / myPairs.length >= 0.5;
   }
 
-  const STOP = /^(?:(?:okay|ok|no|hey|please)[\s,.!]+)*(?:(?:stop(?: it| talking)?|quiet|be quiet|shut up|enough|that's enough|wait|hold on|never ?mind)(?:[\s,.!]+|$))+(?:please|jarvis)?[\s,.!]*$/i;
+  const STOP = /^(?:(?:okay|ok|no|hey|please)[\s,.!]+)*(?:(?:stop(?: it| that| talking| scrolling| typing| clicking| there| now| everything)?|cancel(?: it| that)?|halt|quiet|be quiet|shut up|enough|that's enough|wait|hold on|never ?mind)(?:[\s,.!]+|$))+(?:please|jarvis)?[\s,.!]*$/i;
   const isStopPhrase = (text) => STOP.test(String(text || "").trim());
 
   // "Stop, what's the weather?" is an interruption followed by the real request.

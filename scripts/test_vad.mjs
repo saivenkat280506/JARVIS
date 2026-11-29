@@ -63,6 +63,11 @@ test("transcripts are interpreted safely", () => {
   assert.equal(interpret("Jarvis").type, "name");
   assert.equal(interpret("Jarvis, stop listening.").type, "sleep");
   assert.equal(interpret("yes, do it", { needsApproval: true }).type, "confirm-needs-name");
+  // Filler in front must not let a bystander approve.
+  for (const said of ["um yes", "So, go ahead.", "please do it", "Great, confirm"]) {
+    assert.equal(interpret(said, { needsApproval: true }).type, "confirm-needs-name", said);
+  }
+  assert.equal(interpret("what is the time", { needsApproval: true }).type, "command");
   assert.equal(interpret("Jarvis, confirm", { needsApproval: true }).type, "command");
 });
 
@@ -81,6 +86,11 @@ test("our own voice is recognised as echo", () => {
   assert.equal(isEcho("open the calculator", said), false);
   assert.equal(isStopPhrase("Stop."), true);
   assert.equal(isStopPhrase("stop the music"), false);
+  assert.equal(isStopPhrase("Stop scrolling."), true);
+  for (const said of ["Stop that.", "Stop now", "Cancel", "Cancel that.", "Halt.", "Stop typing", "Stop clicking", "Never mind."]) {
+    assert.equal(isStopPhrase(said), true, said);
+  }
+  assert.equal(isStopPhrase("cancel my 5pm reminder"), false);
   assert.equal(isUnfinished("open notes and"), true);
   assert.equal(isUnfinished("open notes"), false);
 });

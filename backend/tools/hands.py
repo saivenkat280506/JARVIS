@@ -11,10 +11,12 @@ screen. This module decides what is allowed:
 """
 from __future__ import annotations
 
+import contextvars
 import difflib
 import hashlib
 import json
 import logging
+import os
 import re
 import subprocess
 import tempfile
@@ -32,6 +34,12 @@ logger = logging.getLogger(__name__)
 _SOURCE_DIR = Path(__file__).resolve().parents[1] / "hands"
 _build_lock = threading.Lock()
 
+# Work on screen happens in worker threads, which cannot be cancelled. Each task
+# therefore takes a ticket, and a task whose ticket is out of date may do no more.
+_task_lock = threading.Lock()
+_current_task = 0
+_my_task: contextvars.ContextVar[Optional[int]] = contextvars.ContextVar("jarvis_screen_task", default=None)
+
 # Apps where a wrong click could run commands, expose secrets or grant access.
 _BLOCKED = (
     "terminal", "iterm", "warp", "ghostty", "kitty", "alacritty", "hyper", "script editor", "code",
@@ -40,6 +48,8 @@ _BLOCKED = (
     "system preferences", "disk utility", "securityagent", "usernotificationcenter", "loginwindow",
     "coreautha", "universalaccessauthwarn", "automator", "shortcuts",
 )
+_BROWSERS = ("google chrome", "safari", "arc", "dia", "zen", "firefox", "microsoft edge", "brave browser",
+             "chromium", "vivaldi", "opera")
 _NOT_TARGETS = {"jarvis", "j.a.r.v.i.s.", "dock", "window server", "control center", "notification center",
                 "spotlight", "wallpaper", "textinputmenuagent"}
 _MESSAGING = ("whatsapp", "messages", "mail", "slack", "discord", "telegram", "signal", "microsoft teams",
@@ -50,6 +60,9 @@ _RISKY = re.compile(
     r"authori[sz]e|grant|agree|accept|transfer|reset|format|empty|replace|overwrite|don'?t save|leave|"
     r"block|report|call|donate|withdraw|shut ?down|restart|force quit|sleep|move to (?:bin|trash)|revert)\b",
     re.I)
+_MESSAGING_SITES = re.compile(r"\b(?:whatsapp|gmail|inbox|messenger|telegram|discord|slack|outlook|"
+                              r"microsoft teams|signal|instagram)\b", re.I)
+_SEARCH_PAGE = re.compile(r"Google Search|[-–] Bing\b|DuckDuckGo")
 _SENDING = re.compile(r"\b(?:send|post|call)\b", re.I)
 _ROLE_WORDS = {"AXButton": "button", "AXLink": "link", "AXTextField": "field", "AXTextArea": "text area",
                "AXCheckBox": "checkbox", "AXMenuItem": "menu item", "AXMenuBarItem": "menu"}
@@ -69,6 +82,35 @@ class HandsError(Exception):
     def __init__(self, message: str, code: str = "failed") -> None:
         super().__init__(message)
         self.code = code
+
+
+def claim() -> int:
+    """Start a screen task. Any earlier one can no longer act."""
+    global _current_task
+    with _task_lock:
+        _current_task += 1
+        ticket = _current_task
+    _my_task.set(ticket)
+    return ticket
+
+
+def halt(ticket: Optional[int] = None) -> None:
+    """Stop the screen task holding this ticket, or whichever is running."""
+    global _current_task
+    with _task_lock:
+        if ticket is None or ticket == _current_task:
+            _current_task += 1
+
+
+def stopped() -> bool:
+    """Whether the task this code is working for has been stopped or overtaken."""
+    mine = _my_task.get()
+    return mine is not None and mine != _current_task
+
+
+def _check_still_wanted() -> None:
+    if stopped():
+        raise HandsError("Stopped.", "stopped")
 
 
 def helper_path() -> Path:
@@ -95,16 +137,46 @@ def helper_path() -> Path:
 
 def _helper(command: str, **payload: Any) -> Dict[str, Any]:
     binary = helper_path()
+    # Typing and gliding can be cut off part way. A click is told to stand down instead,
+    # as killing it could leave the mouse button held.
+    interruptible = command == "type" or (command == "glide" and payload.get("seconds", 0) > 0)
+    marker = (Path(tempfile.gettempdir()) / f"jarvis-stop-{os.getpid()}-{threading.get_ident()}"
+              if command in ("click", "scroll") else None)
+    if marker:
+        marker.unlink(missing_ok=True)
+        payload["cancel"] = str(marker)
     try:
-        res = subprocess.run([str(binary), command, json.dumps(payload)], capture_output=True, text=True,
-                             timeout=25, check=False)
-        data = json.loads(res.stdout)
+        process = subprocess.Popen([str(binary), command, json.dumps(payload)], stdout=subprocess.PIPE,
+                                   stderr=subprocess.DEVNULL, text=True)
+        deadline = time.monotonic() + 25
+        while True:
+            try:
+                output = process.communicate(timeout=0.1)[0]
+                break
+            except subprocess.TimeoutExpired:
+                if marker and stopped():
+                    marker.touch()
+                if (interruptible and stopped()) or time.monotonic() > deadline:
+                    process.kill()
+                    process.communicate()
+                    _check_still_wanted()
+                    raise
+        data = json.loads(output)
     except (OSError, subprocess.SubprocessError, ValueError) as exc:
         logger.warning("Screen helper %s failed: %s", command, exc)
         raise HandsError("My screen helper did not respond.") from exc
+    finally:
+        if marker:
+            marker.unlink(missing_ok=True)
     if not data.get("success"):
         raise HandsError(data.get("error") or "That did not work.", data.get("code") or "failed")
     return data
+
+
+def _act(command: str, **payload: Any) -> Dict[str, Any]:
+    """Anything that touches the screen, refused once the task is no longer wanted."""
+    _check_still_wanted()
+    return _helper(command, **payload)
 
 
 def _require_permission() -> None:
@@ -119,6 +191,10 @@ def _require_permission() -> None:
 def is_blocked(app: str) -> bool:
     name = app.strip().lower()
     return any(name == b or (len(b) > 4 and name.startswith(b)) for b in _BLOCKED)
+
+
+def is_browser(app: str) -> bool:
+    return app.strip().lower() in _BROWSERS
 
 
 def is_messaging(app: str) -> bool:
@@ -140,8 +216,20 @@ def _front_window(app: str = "") -> Optional[Dict[str, Any]]:
     return None
 
 
+def _window_of(app: str, front: bool = False) -> Dict[str, Any]:
+    """The app's window as things stand, without bringing anything forward."""
+    state = _helper("windows")
+    window = next((w for w in state["windows"] if _clean_app(w["app"]).lower() == app.lower()), None)
+    if front and (not window or state["front_pid"] != window["pid"]):
+        raise HandsError(f"{app} is no longer in front, so I stopped.", "not_front")
+    if not window:
+        raise HandsError(f"{app} has no window open.")
+    return {**window, "app": app}
+
+
 def target(app: str = "") -> Dict[str, Any]:
     """The window to work in, brought to the front."""
+    _check_still_wanted()           # a stopped task must not pull the user back
     wanted = _clean_app(app)
     if wanted:
         wanted = match_app(wanted) or wanted
@@ -212,12 +300,14 @@ def _read_picture(window: Dict[str, Any]) -> List[Dict[str, Any]]:
             for line in lines]
 
 
-def look(app: str = "") -> Dict[str, Any]:
+def look(app: str = "", quiet: bool = False) -> Dict[str, Any]:
     """The window and everything in it that can be named."""
     _require_permission()
-    window = target(app)
-    overlay.status(f"Looking at {window['app']}", window["app"])
-    items = _helper("elements", pid=window["pid"])["elements"]
+    # A quiet look is a follow-up: if the user has moved elsewhere, leave them there.
+    window = _window_of(app, front=True) if quiet and app else target(app)
+    if not quiet:
+        overlay.status(f"Looking at {window['app']}", window["app"])
+    items = _helper("elements", pid=window["pid"], browser=is_browser(window["app"]))["elements"]
     # The Apple menu restarts and logs out the Mac, so it is not offered at all.
     items = [i for i in items if not (i["role"] == "AXMenuBarItem" and i["label"] == "Apple")]
     if sum(1 for i in items if i["role"] != "AXMenuBarItem" and i["label"]) < 4:
@@ -225,9 +315,28 @@ def look(app: str = "") -> Dict[str, Any]:
     return {"window": window, "items": items}
 
 
+def is_address_bar(field: Dict[str, Any]) -> bool:
+    """The browser's own bar, not a web form's "Email address"."""
+    return not field.get("web") and bool(re.search(r"address|search", field.get("label", ""), re.I))
+
+
+def is_search_field(field: Dict[str, Any]) -> bool:
+    """Whether Return here only searches or goes somewhere."""
+    return bool(field.get("search") or is_address_bar(field)
+                or re.match(r"search\b", field.get("label", ""), re.I))
+
+
+def on_messaging_page(app: str) -> bool:
+    """Whether the browser is showing a site where Return or a button sends a message."""
+    if not is_browser(app):
+        return False
+    title = front_title(app)
+    return bool(title) and not _SEARCH_PAGE.search(title) and bool(_MESSAGING_SITES.search(title))
+
+
 def risk_of(app: str, label: str) -> str:
     """"refuse", "confirm" or "" for pressing something with this name."""
-    if is_messaging(app) and _SENDING.search(label):
+    if _SENDING.search(label) and (is_messaging(app) or on_messaging_page(app)):
         return "refuse"
     return "confirm" if _RISKY.search(label) else ""
 
@@ -236,7 +345,7 @@ def _press(window: Dict[str, Any], item: Dict[str, Any], label: str, count: int 
     """Take JARVIS's cursor to an item, then click it."""
     travel = overlay.move(item["x"], item["y"], item.get("w", 0), item.get("h", 0),
                           text=f"Clicking {label}", app=window["app"])
-    _helper("click", x=item["x"], y=item["y"], pid=window["pid"], count=count, right=right, travel=travel)
+    _act("click", x=item["x"], y=item["y"], pid=window["pid"], count=count, right=right, travel=travel)
     overlay.press(count)
 
 
@@ -283,12 +392,13 @@ def click(label: str, app: str = "", count: int = 1, right: bool = False,
 
 
 @_guarded
-def type_words(text: str, app: str = "") -> Dict[str, Any]:
+def type_words(text: str, app: str = "", in_place: bool = False) -> Dict[str, Any]:
     words = " ".join("".join(c if c.isprintable() else " " for c in text).split())[:500]
     if not words:
         return {"success": False, "error": "There is nothing to type."}
     _require_permission()
-    window = target(app)
+    # Part way through a step, a user who has switched apps is left where they are.
+    window = _window_of(app, front=True) if in_place and app else target(app)
     field = _helper("focused", pid=window["pid"])["focused"]
     if field.get("secure"):
         return {"success": False, "error": "I never type into password fields."}
@@ -297,12 +407,12 @@ def type_words(text: str, app: str = "") -> Dict[str, Any]:
         return {"success": False, "error": f"No text box is selected in {window['app']}. "
                                            "Ask me to click the box first."}
     overlay.typing(words)
-    _helper("type", text=words, pid=window["pid"])
+    _act("type", text=words, pid=window["pid"])
     return {"success": True, "message": f"Typed {words} into {window['app']}.", "app": window["app"]}
 
 
 @_guarded
-def press_keys(keys: str, app: str = "", approved: bool = False) -> Dict[str, Any]:
+def press_keys(keys: str, app: str = "", approved: bool = False, in_place: bool = False) -> Dict[str, Any]:
     parts = keys.lower().split("+")
     key, modifiers = parts[-1], set(parts[:-1])
     if "cmd" in modifiers and key == "q":
@@ -310,16 +420,30 @@ def press_keys(keys: str, app: str = "", approved: bool = False) -> Dict[str, An
     if "ctrl" in modifiers and "cmd" in modifiers:
         return {"success": False, "error": "I do not use that shortcut."}
     _require_permission()
-    window = target(app)
+    window = _window_of(app, front=True) if in_place and app else target(app)
     name = window["app"]
+    # Keys that put characters in a box are typing, and passwords are never typed.
+    writes = (not modifiers - {"shift"} and (len(key) == 1 or key == "space")) or (key == "v" and "cmd" in modifiers)
+    if writes and _helper("focused", pid=window["pid"])["focused"].get("secure"):
+        return {"success": False, "error": "I never type into password fields."}
     if key == "return" and is_messaging(name):
         return {"success": False, "error": f"I leave sending to you. Press Return in {name} yourself."}
+    if key == "return" and is_browser(name):
+        # Searching and going to an address are fine. Anywhere else on the web, Return
+        # may send a message or submit an order.
+        if not is_search_field(_helper("focused", pid=window["pid"])["focused"]):
+            if on_messaging_page(name):
+                return {"success": False, "error": "I leave sending to you. Press Return yourself."}
+            if not approved:
+                return {"success": False, "requires_confirmation": True,
+                        "error": f"Pressing Return here in {name} may send or submit something.",
+                        "action": {"tool": "ui_key", "args": {"keys": keys, "app": name}}}
     destructive = key == "delete" and bool(modifiers)
     if destructive and not approved:
         return {"success": False, "requires_confirmation": True, "error": f"That shortcut can delete things in {name}.",
                 "action": {"tool": "ui_key", "args": {"keys": keys, "app": name}}}
     overlay.keys(keys)
-    _helper("key", keys=keys, pid=window["pid"])
+    _act("key", keys=keys, pid=window["pid"])
     return {"success": True, "message": f"Pressed {keys.replace('cmd', 'command').replace('+', ' ')} in {name}.",
             "app": name}
 
@@ -334,7 +458,7 @@ def scroll(direction: str = "down", app: str = "") -> Dict[str, Any]:
     x, y = window["x"] + window["width"] / 2, window["y"] + window["height"] / 2
     travel = overlay.move(x, y, app=window["app"])
     overlay.scroll(direction)
-    _helper("scroll", x=x, y=y, pid=window["pid"], lines=lines, travel=travel)
+    _act("scroll", x=x, y=y, pid=window["pid"], lines=lines, travel=travel)
     return {"success": True, "message": f"Scrolled {direction} in {window['app']}.", "app": window["app"]}
 
 
@@ -350,9 +474,45 @@ def describe(app: str = "") -> Dict[str, Any]:
 
 
 @_guarded
-def observe(app: str = "") -> Dict[str, Any]:
+def observe(app: str = "", quiet: bool = False) -> Dict[str, Any]:
     """What is on screen now, for a task of several steps."""
-    return {"success": True, **look(app)}
+    return {"success": True, **look(app, quiet)}
+
+
+@_guarded
+def glide(app: str, direction: str, home: List[float], continuing: bool, seconds: float = 2.5) -> Dict[str, Any]:
+    """Scroll smoothly for a moment, leaving the pointer over the page for the next call.
+
+    "moved" is False when nothing shifted: the page has ended, or is still loading more.
+    """
+    _require_permission()
+    # Part way through, a user who has switched apps is not pulled back.
+    window = _window_of(app, front=True) if continuing else target(app)
+    travel = 0.0
+    if not continuing:
+        travel = overlay.move(window["x"] + window["width"] / 2, window["y"] + window["height"] / 2, app=window["app"])
+    overlay.scroll(direction)        # each part, so the screen stays lit through a long page
+    result = _act("glide", pid=window["pid"], direction=direction, seconds=seconds, keep=True, travel=travel,
+                  home=home, continuing=continuing)
+    return {"success": True, "moved": result.get("moved", False), "app": window["app"]}
+
+
+def pointer_home() -> Optional[List[float]]:
+    """Where the user's pointer is now, to be returned there later."""
+    try:
+        return _helper("pointer").get("home")
+    except HandsError:
+        return None
+
+
+def release_pointer(home: Optional[List[float]]) -> None:
+    """Hand the pointer back after scrolling; a scroll still running then stops itself."""
+    if not home:
+        return
+    try:
+        _helper("glide", pid=0, seconds=0, home=home)
+    except HandsError as exc:
+        logger.warning("Could not return the pointer: %s", exc)
 
 
 @_guarded
@@ -369,6 +529,14 @@ def warm_up() -> None:
         helper_path()
     except HandsError as exc:
         logger.warning("Screen control is unavailable: %s", exc)
+
+
+def front_title(app: str) -> str:
+    """The title of the app's front window, or nothing if that cannot be told."""
+    try:
+        return _helper("title", pid=_window_of(app)["pid"]).get("title", "")
+    except HandsError:
+        return ""
 
 
 def focused_field(app: str) -> Dict[str, Any]:

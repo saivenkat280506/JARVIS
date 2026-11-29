@@ -72,6 +72,7 @@ class Overlay:
         self._lock = threading.RLock()
         self._at: Optional[Tuple[float, float]] = None
         self.active = False
+        self._task = 0
 
     # -- the process ----------------------------------------------------------
     def _spawn(self) -> Optional[subprocess.Popen]:
@@ -85,6 +86,17 @@ class Overlay:
         except (OSError, hands.HandsError) as exc:
             logger.warning("The screen overlay is unavailable: %s", exc)
             return None
+
+    def _prepare(self) -> None:
+        """Build the helper before taking the lock: compiling takes long, and stop must not wait."""
+        if os.environ.get("JARVIS_OVERLAY") == "off" or (self._process and self._process.poll() is None):
+            return
+        from tools import hands
+
+        try:
+            hands.helper_path()
+        except (OSError, hands.HandsError) as exc:
+            logger.warning("The screen overlay is unavailable: %s", exc)
 
     def _send(self, action: str, start: bool = True, **payload: Any) -> bool:
         line = json.dumps({"do": action, **preferences(), **payload}) + "\n"
@@ -103,12 +115,16 @@ class Overlay:
         return False
 
     # -- a task ---------------------------------------------------------------
-    def begin(self, app: str = "", text: str = "Getting ready") -> None:
+    def begin(self, app: str = "", text: str = "Getting ready") -> int:
+        """Returns a ticket, so a task that has been overtaken cannot end the newer one."""
+        self._prepare()
         with self._lock:
             if not self.active:
                 self._at = None
             self.active = True
+            self._task += 1
             self._send("begin", title=app, text=text)
+            return self._task
 
     def status(self, text: str, app: str = "") -> None:
         with self._lock:
@@ -151,17 +167,21 @@ class Overlay:
             if self.active:
                 self._send("scroll", direction=direction, text=f"Scrolling {direction}")
 
-    def end(self, state: str = "done", text: str = "") -> None:
-        """state: done, waiting, stopped or hide."""
+    def end(self, state: str = "done", text: str = "", ticket: Optional[int] = None) -> None:
+        """state: done, ready, waiting, stopped or hide."""
         with self._lock:
+            if ticket is not None and ticket != self._task:
+                return
             self.active = False
             short = text if len(text) <= 62 else text[:61] + "…"
             self._send("end", start=False, state=state, **({"text": short} if short else {}))
 
     def demo(self) -> bool:
-        """A rehearsal that clicks nothing."""
+        """A rehearsal that clicks nothing. Refused while a real task is on screen."""
+        self._prepare()
         with self._lock:
-            self.active = False
+            if self.active:
+                return False
             return self._send("demo")
 
     def close(self) -> None:
