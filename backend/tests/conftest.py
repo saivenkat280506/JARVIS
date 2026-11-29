@@ -38,6 +38,22 @@ from storage.reminders import default_reminder_storage
 from storage.tasks import default_task_storage
 
 
+@pytest.fixture(autouse=True, scope="session")
+def test_client_host() -> None:
+    """The web test client calls itself "testserver", which the app rightly refuses."""
+    import bridge
+
+    bridge._ALLOWED_HOSTS.add("testserver")
+
+
+@pytest.fixture(autouse=True)
+def fresh_computer_mode() -> None:
+    """Computer mode is remembered per conversation; no test inherits another's."""
+    from agent import live
+
+    live._sessions.clear()
+
+
 @pytest.fixture(autouse=True)
 def guard_against_production_database() -> None:
     """Fail immediately if any test or singleton attempts to touch production database."""

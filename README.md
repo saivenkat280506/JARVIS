@@ -116,7 +116,8 @@ must be allowed for JARVIS in macOS Privacy & Security settings.
   TextEdit". While it works, the screen edges light up, a JARVIS cursor glides to
   each button, brackets lock onto it before the click, and a bar at the bottom says
   what is happening (green when done, amber when it needs your OK, red when it
-  stopped). Your own pointer is borrowed only for the instant of a click, then put
+  stopped). Your own pointer is borrowed only for a click, or held over the page during a slow
+  scroll, then put
   back; moving the mouse while JARVIS's cursor is travelling stops the task. Choose
   among eight cursor colours, turn the edge light off, or preview the effects with
   the cursor button in the window's header. It reads each app's own button names (and falls back
@@ -129,6 +130,18 @@ must be allowed for JARVIS in macOS Privacy & Security settings.
   Return for you; never presses Send in messaging apps; and asks for "Jarvis, confirm"
   before anything that sends, deletes, buys, installs, shares or allows. He only
   types words you said, never text read off the screen.
+- **Computer mode (one step at a time):** opening a website or using the screen
+  starts it, or say "computer mode". He stays listening and each thing you say acts
+  on the same app, with no model in between: "Open Google", "Type Figma", "Open the
+  Figma website" (or "the first result"), "Scroll slowly till the end", "Open a new
+  tab", "Close Figma", "Search what is the Peltier effect", "Press enter", "Go
+  back". Steps said while he is busy wait their turn; a long scroll gives way to the
+  next step, and "stop" halts everything. Successful steps are shown, not spoken, so
+  he can keep listening. "That's all" ends the mode, as do three quiet minutes. "Select a profile" lists
+  Chrome's choices; "select the Work profile" picks one. "Close it" closes the tab.
+  Outside a search box or the address bar, Return on a web page waits for "Jarvis,
+  confirm", and on messaging sites it is left to you. See
+  [where it can still fail](docs/FAILURE_POINTS.md).
 - **WhatsApp:** "Open WhatsApp and send Kartik hi". JARVIS writes the draft in
   that chat; **you press Return to send**. Names are looked up in the Mac's Contacts
   app (allow it when asked), or in `contacts.json` in the data directory:

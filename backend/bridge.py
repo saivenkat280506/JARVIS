@@ -41,6 +41,7 @@ from agent.runtime import AgentRuntime, create_agent_runtime
 from agent.tool_registry import create_default_registry
 from agent.brain import Brain
 from agent.persona import build_greeting, build_system_prompt
+from agent import live
 from tools import hands
 from tools import overlay as screen_overlay
 from security.approval import default_approval_manager
@@ -251,8 +252,16 @@ app = FastAPI(
 _ALLOWED_ORIGIN = r"^(tauri://localhost|https?://(tauri\.localhost|localhost|127\.0\.0\.1)(:\d+)?)$"
 
 
+# A website can point its own name at this machine and read replies as if same-origin,
+# sending no Origin at all, so the name it was reached by is checked as well.
+_ALLOWED_HOSTS = {"127.0.0.1", "localhost", "[::1]"}
+
+
 @app.middleware("http")
 async def reject_foreign_origins(request: Request, call_next):
+    host = re.sub(r":\d+$", "", request.headers.get("host", "").lower())
+    if host not in _ALLOWED_HOSTS:
+        return JSONResponse({"detail": "Host not allowed."}, status_code=403)
     origin = request.headers.get("origin")
     if origin and not re.match(_ALLOWED_ORIGIN, origin):
         return JSONResponse({"detail": "Origin not allowed."}, status_code=403)
@@ -379,7 +388,10 @@ def _speech_vocabulary() -> str:
     words += [name.title() for name in saved_contacts()]
     unique = list(dict.fromkeys(w.strip() for w in words if w.strip()))[:25]
     terms = list(dict.fromkeys(_COMMON_TERMS + unique))
-    return f"Commands for JARVIS, a desktop assistant. Topics include {', '.join(terms)}."
+    # Command words come last, where they weigh most; names now on screen join them.
+    on_screen = "".join(f"{name}, " for name in live.screen_names()[:20])
+    return (f"Commands for JARVIS, a desktop assistant. Topics include {', '.join(terms)}. "
+            f"Commands include open, close, type, search, scroll, new tab, select {on_screen}profile.")
 
 
 @app.post("/api/voice/tts_stream")
@@ -652,6 +664,9 @@ async def get_history(conversation_id: str = "deck_session", limit: int = 50):
 @app.post("/api/clear")
 async def clear_history(conversation_id: str = "deck_session"):
     """Clear conversation history from SQLite storage."""
+    # A fresh conversation starts outside computer mode.
+    if live.end(conversation_id):
+        screen_overlay.overlay.end("hide")
     try:
         success = default_conversation_storage.clear_conversation(conversation_id=conversation_id)
         return {"status": "cleared", "conversation_id": conversation_id, "success": success}
@@ -837,7 +852,8 @@ async def set_control_style(request: ControlRequest):
 async def preview_control_style():
     """Play the on-screen effects without clicking or typing anything."""
     if not await asyncio.to_thread(screen_overlay.overlay.demo):
-        raise HTTPException(status_code=503, detail="The screen overlay could not be started.")
+        raise HTTPException(status_code=503, detail="I cannot play the preview while I am using the screen, "
+                                                    "or the overlay could not be started.")
     return {"success": True}
 
 

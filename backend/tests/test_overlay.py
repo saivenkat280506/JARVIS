@@ -139,7 +139,8 @@ def test_a_task_lights_the_screen_and_puts_it_out(screen, monkeypatch, tmp_path,
 
     events = asyncio.run(run())
     assert _states(events) == ["start", "step", "done"]
-    assert screen.actions()[0] == "begin" and screen.messages[-1] == {**screen.messages[-1], "do": "end", "state": "done"}
+    # The screen stays lit afterwards, waiting for the next spoken step.
+    assert screen.actions()[0] == "begin" and screen.messages[-1] == {**screen.messages[-1], "do": "end", "state": "ready"}
 
 
 def test_a_risky_step_leaves_the_screen_waiting(screen, monkeypatch, tmp_path, no_waiting):
@@ -166,3 +167,13 @@ def test_interrupting_a_task_puts_the_screen_out(screen, monkeypatch, tmp_path, 
     asyncio.run(run())
     assert screen.messages[-1]["do"] == "end" and screen.messages[-1]["state"] == "stopped"
     assert not overlay_module.overlay.active
+
+
+@pytest.mark.parametrize("answer", ["Jarvis confirm", "Jarvis, confirm.", "jarvis confirm", "confirm"])
+def test_the_confirmation_works_however_it_is_typed(screen, monkeypatch, tmp_path, no_waiting, answer):
+    fake = FakeHands(monkeypatch, NOTES)
+    agent = _agent(tmp_path, NoModel())
+    _turn(agent, "click Delete in Notes", answer)
+    assert fake.did("click") == []
+    _turn(agent, answer, answer)
+    assert len(fake.did("click")) == 1 and screen.messages[-1]["state"] == "done"

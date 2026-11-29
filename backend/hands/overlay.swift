@@ -9,7 +9,7 @@
 //     {"do":"move","x":10,"y":20,"w":40,"h":24,"duration":0.4,"text":"Clicking 7"}
 //     {"do":"press"}   {"do":"type","text":"hi"}   {"do":"key","keys":"⌘ N"}
 //     {"do":"scroll","direction":"down"}   {"do":"status","text":"Planning"}
-//     {"do":"end","state":"done|waiting|stopped|hide","text":"Done"}
+//     {"do":"end","state":"done|ready|waiting|stopped|hide","text":"Done"}
 //     {"do":"demo","color":"cyan"}
 //
 // Positions use the screen's own coordinates: top-left origin of the main display.
@@ -174,6 +174,13 @@ private final class EdgeLight {
         sweep.colors = [faint, light.cgColor, hot.cgColor, light.cgColor, faint, light.cgColor, hot.cgColor,
                         light.cgColor, faint]
         CATransaction.commit()
+    }
+
+    func dim(_ quiet: Bool) {
+        let level: Float = quiet ? 0.45 : 1
+        if window.root.opacity == level { return }
+        animate(window.root, "opacity", from: window.root.presentation()?.opacity ?? window.root.opacity, to: level, 0.5)
+        quietly { window.root.opacity = level }
     }
 
     func appear() {
@@ -600,6 +607,7 @@ private final class Overlay {
         let wanted = edge ?? wantsEdge
         if let name = colour { theme = Theme(name) }
         if visible && wanted == wantsEdge {
+            edges.forEach { $0.dim(false) }
             edges.forEach { $0.colour(theme.light) }
             cursor?.apply(theme)
             bar?.apply(theme, light: theme.light)
@@ -707,6 +715,17 @@ private final class Overlay {
     private func end(_ state: String, text: String?) {
         if !visible { return }
         if state == "hide" { hide(0.35); return }
+        if state == "ready" {
+            // Between spoken steps: stay on, dimmed, while the next one is awaited.
+            lock.clear()
+            edges.forEach { $0.dim(true) }
+            edges.forEach { $0.colour(theme.light) }
+            bar?.apply(theme, light: theme.light)
+            bar?.show(text: text ?? "Listening for your next step", advice: "Say “stop” or “that’s all”")
+            cursor?.say("JARVIS")
+            later(60) { [weak self] in self?.hide(0.7) }
+            return
+        }
         let light: NSColor
         let words: String
         let linger: Double

@@ -80,6 +80,12 @@ document.addEventListener("DOMContentLoaded", () => {
   }
   window.addEventListener("jarvis:control", ({ detail }) => showControl(detail.state));
   window.addEventListener("jarvis:turn", () => showControl(""));
+  window.addEventListener("jarvis:mode", ({ detail }) => {
+    if (detail.on !== document.body.classList.contains("computer-mode")) {
+      window.JarvisHud?.log(detail.on ? `COMPUTER MODE · ${detail.app.toUpperCase()}` : "COMPUTER MODE OFF");
+    }
+    document.body.classList.toggle("computer-mode", detail.on);
+  });
 
   // --- Cursor style ---
   const COLOURS = {

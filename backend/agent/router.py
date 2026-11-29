@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import difflib
 import re
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -66,6 +67,21 @@ def _plausible_app(spoken: str) -> Optional[str]:
     return None
 _app_cache: tuple = (0.0, [])
 _app_paths: Dict[str, str] = {}
+# Folders macOS asks permission for. Reading one stalls until the question is answered.
+_GUARDED_FOLDERS = (str(Path.home() / "Desktop"),)
+
+
+def _apps_in(folder: str) -> List[Path]:
+    root = Path(folder)
+    if folder not in _GUARDED_FOLDERS:
+        # Some apps sit one folder down, such as a vendor's own folder.
+        return [*root.glob("*.app"), *root.glob("[!.]*/*.app")]
+    found: List[Path] = []
+    # Looked at aside, so an unanswered permission question cannot freeze the assistant.
+    reader = threading.Thread(target=lambda: found.extend(root.glob("*.app")), daemon=True)
+    reader.start()
+    reader.join(0.5)
+    return [] if reader.is_alive() else found
 
 
 def installed_apps(fresh: bool = False) -> List[str]:
@@ -73,8 +89,7 @@ def installed_apps(fresh: bool = False) -> List[str]:
     if fresh or time.monotonic() - _app_cache[0] > 60:
         paths: Dict[str, str] = {}
         for folder in _APP_FOLDERS:
-            # Some apps sit one folder down, such as a vendor's own folder.
-            for found in [*Path(folder).glob("*.app"), *Path(folder).glob("[!.]*/*.app")]:
+            for found in _apps_in(folder):
                 if not any(part.endswith(".app") for part in found.parts[:-1]):
                     paths.setdefault(found.stem, str(found))
         _app_paths.clear()
@@ -100,6 +115,35 @@ def _sounds_like(name: str) -> str:
     for old, new in (("ph", "f"), ("ck", "k"), ("c", "k"), ("q", "k"), ("w", "f"), ("v", "f"), ("z", "s")):
         text = text.replace(old, new)
     return re.sub(r"(.)\1+", r"\1", re.sub(r"(?<!^)[aeiouyh]", "", text))
+
+
+def closest_name(spoken: str, names: List[str]) -> Optional[str]:
+    """The name on screen that was most plausibly said, however it was spelt.
+
+    Recognition writes unfamiliar names by ear ("Sunita" as "Soon Eater"), so the
+    consonant outlines are compared too. None when two are about equally likely.
+    """
+    said = re.sub(r"[^a-z0-9]", "", spoken.lower())
+    if not said:
+        return None
+
+    def score(name: str) -> float:
+        plain = re.sub(r"[^a-z0-9]", "", name.lower())
+        if said == plain:
+            return 2.0
+        if len(said) >= 4 and (said in plain or (len(plain) >= 4 and plain in said)):
+            return 1.5
+        spelt = difflib.SequenceMatcher(None, said, plain).ratio()
+        heard, written = _sounds_like(said), _sounds_like(plain)
+        by_ear = difflib.SequenceMatcher(None, heard, written).ratio() if len(heard) >= 3 else 0.0
+        return max(spelt, by_ear)
+
+    ranked = sorted(((score(name), name) for name in names), key=lambda pair: -pair[0])
+    if not ranked or ranked[0][0] < 0.7:
+        return None
+    if len(ranked) > 1 and ranked[0][0] - ranked[1][0] < 0.1:
+        return None
+    return ranked[0][1]
 
 
 def match_app(spoken: str, apps: Optional[List[str]] = None) -> Optional[str]:
@@ -146,7 +190,8 @@ _NAME = r"j\.?a\.?r\.?v\.?i\.?s"
 # Addressing him by name changes nothing about the request.
 _VOCATIVE_START = re.compile(
     rf"^(?:(?:hey|hi|okay|ok|hello)[\s,]+)?{_NAME}\b(?:\s*[,.!:]+\s*|\s+(?=(?:can|could|would|will|please|what|who|how|"
-    r"when|where|open|close|tell|set|play|search|find|create|make|show|check|remind|turn|stop|is|are|do)\b))(?=\S)", re.I)
+    r"when|where|open|close|tell|set|play|search|find|create|make|show|check|remind|turn|stop|is|are|do|"
+    r"confirm|cancel|proceed|approve)\b))(?=\S)", re.I)
 _DICTATION = re.compile(r"\b(?:type|write|saying|says|message|send|called|named|search)\b", re.I)
 _VOCATIVE_END = re.compile(
     rf"(?:\s*,\s*{_NAME}|(?<!\bis)(?<!\babout)(?<!\bfor)(?<!\bnamed)(?<!\bcalled)(?<!\bof)(?<!\bthe)(?<!\bopen)"

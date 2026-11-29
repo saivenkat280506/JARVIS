@@ -63,6 +63,12 @@ func isSecure(_ element: AXUIElement) -> Bool {
     text(element, kAXSubroleAttribute) == "AXSecureTextField" || text(element, kAXRoleAttribute) == "AXSecureTextField"
 }
 
+/// Set by creating the file named in "cancel": the user has said stop.
+func cancelled() -> Bool {
+    guard let marker = input["cancel"] as? String else { return false }
+    return FileManager.default.fileExists(atPath: marker)
+}
+
 func requireTrust() {
     if !AXIsProcessTrusted() { fail("Accessibility permission is needed.", "needs_permission") }
 }
@@ -104,27 +110,50 @@ func label(_ element: AXUIElement, role: String) -> String {
     return ""
 }
 
-func elements(pid: pid_t) -> [[String: Any]] {
+/// A link wrapping several lines has a frame whose middle may be empty space, so aim
+/// at the largest piece of text inside it instead.
+func solidPart(_ link: AXUIElement, within bounds: CGRect) -> CGRect? {
+    var queue = children(link).map { ($0, 1) }
+    var index = 0
+    var best: CGRect?
+    while index < queue.count && index < 30 {
+        let (child, depth) = queue[index]
+        index += 1
+        let role = text(child, kAXRoleAttribute)
+        if role == "AXStaticText", let box = frame(child), box.width > 3, box.height > 3,
+           bounds.contains(CGPoint(x: box.midX, y: box.midY)),
+           box.width * box.height > (best.map { $0.width * $0.height } ?? 0) {
+            best = box
+        }
+        if depth < 5 { queue += children(child).map { ($0, depth + 1) } }
+    }
+    return best
+}
+
+func elements(pid: pid_t, browser: Bool) -> [[String: Any]] {
     let app = AXUIElementCreateApplication(pid)
     AXUIElementSetMessagingTimeout(app, 1.0)
     // Electron apps such as Notion only describe themselves when asked to.
     AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+    // Browsers describe the page itself only to an assistive client.
+    if browser { AXUIElementSetAttributeValue(app, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue) }
 
     func scan() -> [[String: Any]] {
         var found: [[String: Any]] = []
         guard let window = (attribute(app, kAXFocusedWindowAttribute) as! AXUIElement?)
                 ?? (attribute(app, kAXWindowsAttribute) as? [AXUIElement])?.first else { return found }
         let bounds = frame(window) ?? .infinite
-        var queue: [AXUIElement] = [window]
-        if let bar = attribute(app, kAXMenuBarAttribute) { queue += children(bar as! AXUIElement) }
+        var queue: [(AXUIElement, Bool)] = [(window, false)]   // the flag marks what is inside a web page
+        if let bar = attribute(app, kAXMenuBarAttribute) { queue += children(bar as! AXUIElement).map { ($0, false) } }
         let deadline = Date().addingTimeInterval(4)
         var visited = 0
         var index = 0
-        while index < queue.count && visited < 4000 && found.count < 350 && Date() < deadline {
-            let element = queue[index]
+        while index < queue.count && visited < (browser ? 8000 : 4000) && found.count < 350 && Date() < deadline {
+            let (element, inPage) = queue[index]
             index += 1
             visited += 1
             let role = text(element, kAXRoleAttribute)
+            let page = inPage || role == "AXWebArea"
             let inMenuBar = role == "AXMenuBarItem"
             // A drop-down hangs outside the window, and exists to be read only while open.
             let inMenu = inMenuBar || role == "AXMenuItem"
@@ -135,31 +164,38 @@ func elements(pid: pid_t) -> [[String: Any]] {
                     if AXUIElementCopyActionNames(element, &actions) == .success,
                        let list = actions as? [String], list.contains(kAXPressAction) { actionable = true }
                 }
-                if actionable, let box = frame(element), box.width > 3, box.height > 3,
+                if actionable, var box = frame(element), box.width > 3, box.height > 3,
                    inMenu || bounds.contains(CGPoint(x: box.midX, y: box.midY)) {
+                    if page && role == "AXLink", let part = solidPart(element, within: bounds) { box = part }
                     let name = label(element, role: role)
                     let field = role == "AXTextField" || role == "AXTextArea" || role == "AXComboBox"
                     if !name.isEmpty || field {
-                        found.append([
+                        var item: [String: Any] = [
                             "role": role, "label": name, "x": Double(box.midX), "y": Double(box.midY),
                             "w": Double(box.width), "h": Double(box.height),
                             "secure": isSecure(element),
                             "search": text(element, kAXSubroleAttribute) == "AXSearchField",
                             "enabled": (attribute(element, kAXEnabledAttribute) as? Bool) ?? true,
-                        ])
+                            "web": page,
+                        ]
+                        if role == "AXLink", let address = attribute(element, "AXURL") as? URL {
+                            item["url"] = String(address.absoluteString.prefix(300))
+                        }
+                        found.append(item)
                     }
                 }
             }
             if !inMenuBar || attribute(element, kAXSelectedAttribute) as? Bool == true {
-                queue += children(element)
+                queue += children(element).map { ($0, page) }
             }
         }
         return found
     }
 
     var result = scan()
-    if result.count < 8 {  // an app that has just been asked may need a moment
-        Thread.sleep(forTimeInterval: 0.7)
+    // An app that has just been asked may need a moment, a browser especially for the page itself.
+    if result.count < 8 || (browser && !result.contains { $0["web"] as? Bool == true }) {
+        Thread.sleep(forTimeInterval: 0.8)
         result = scan()
     }
     return result
@@ -169,11 +205,66 @@ func focused(pid: pid_t) -> [String: Any] {
     let app = AXUIElementCreateApplication(pid)
     AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)
     guard let value = attribute(app, kAXFocusedUIElementAttribute) else {
-        return ["role": "", "secure": false, "search": false]
+        return ["role": "", "secure": false, "search": false, "label": ""]
     }
     let element = value as! AXUIElement
-    return ["role": text(element, kAXRoleAttribute), "secure": isSecure(element),
+    let role = text(element, kAXRoleAttribute)
+    // A box inside a web page is not the browser's own address bar, whatever it is called.
+    var inPage = false
+    var above: AXUIElement? = element
+    for _ in 0..<60 {
+        guard let current = above else { break }
+        if text(current, kAXRoleAttribute) == "AXWebArea" { inPage = true; break }
+        above = attribute(current, kAXParentAttribute) as! AXUIElement?
+    }
+    return ["role": role, "secure": isSecure(element), "label": label(element, role: role), "web": inPage,
             "search": text(element, kAXSubroleAttribute) == "AXSearchField"]
+}
+
+// MARK: - Smooth scrolling
+
+/// The part of the front window that scrolls: the largest web page in it, or else the window.
+func scrollArea(pid: pid_t) -> (AXUIElement, CGRect)? {
+    let app = AXUIElementCreateApplication(pid)
+    AXUIElementSetMessagingTimeout(app, 1.0)
+    guard let window = (attribute(app, kAXFocusedWindowAttribute) as! AXUIElement?)
+            ?? (attribute(app, kAXWindowsAttribute) as? [AXUIElement])?.first,
+          let bounds = frame(window) else { return nil }
+    var queue = [window]
+    var index = 0
+    var best: (AXUIElement, CGRect)?
+    while index < queue.count && index < 1500 {
+        let element = queue[index]
+        index += 1
+        if text(element, kAXRoleAttribute) == "AXWebArea", let box = frame(element) {
+            let shown = box.intersection(bounds)
+            if shown.width * shown.height > (best.map { $0.1.width * $0.1.height } ?? 40_000) { best = (element, shown) }
+            continue
+        }
+        queue += children(element)
+    }
+    return best ?? (window, bounds)
+}
+
+/// Small things now on screen and how far down they are, to tell whether the page moved.
+func landmarks(_ root: AXUIElement, within view: CGRect) -> [(AXUIElement, CGFloat)] {
+    var found: [(AXUIElement, CGFloat)] = []
+    var stack = children(root)
+    var visited = 0
+    let deadline = Date().addingTimeInterval(1.5)
+    while let element = stack.popLast(), found.count < 120, visited < 2500, Date() < deadline {
+        visited += 1
+        let box = frame(element)
+        // Anything wholly off screen is skipped, with all it contains.
+        if let box = box, box.width > 0, box.height > 0, !box.intersects(view) { continue }
+        let inside = children(element)
+        if inside.isEmpty {
+            if let box = box, box.height > 0, box.height < view.height * 0.8 { found.append((element, box.minY)) }
+        } else {
+            stack += inside
+        }
+    }
+    return found
 }
 
 func windows() -> [[String: Any]] {
@@ -277,7 +368,7 @@ case "windows":
 case "elements":
     requireTrust()
     guard let pid = number("pid") else { fail("No app was given.") }
-    emit(["success": true, "elements": elements(pid: pid_t(pid))])
+    emit(["success": true, "elements": elements(pid: pid_t(pid), browser: input["browser"] as? Bool == true)])
 
 case "focused":
     requireTrust()
@@ -290,12 +381,17 @@ case "click":
     let target = CGPoint(x: x, y: y)
     if !belongs(target, to: pid_t(pid)) { fail("Something else is covering that spot, so I did not click.", "covered") }
     if !waitStill(number("travel") ?? 0) { fail("You moved the mouse, so I stopped.", "taken_over") }
+    if cancelled() { fail("Stopped.", "stopped") }
     let home = pointerLocation()
     movePointer(to: target)
     Thread.sleep(forTimeInterval: 0.04)
     if owner(at: target) != pid_t(pid) {
         restorePointer(home)
         fail("The screen changed, so I did not click.", "covered")
+    }
+    if cancelled() {
+        restorePointer(home)
+        fail("Stopped.", "stopped")
     }
     let right = input["right"] as? Bool == true
     let count = Int(number("count") ?? 1)
@@ -362,19 +458,81 @@ case "scroll":
     let target = CGPoint(x: x, y: y)
     if owner(at: target) != pid_t(pid) { fail("Something else is covering that window.", "covered") }
     if !waitStill(number("travel") ?? 0) { fail("You moved the mouse, so I stopped.", "taken_over") }
+    if cancelled() { fail("Stopped.", "stopped") }
     let home = pointerLocation()
     movePointer(to: target)
+    Thread.sleep(forTimeInterval: 0.06)   // the move arrives a moment after it is sent
     for _ in 0..<8 {
         let event = CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 1, wheel1: Int32(lines / 8),
                             wheel2: 0, wheel3: 0)
         event?.location = target
         event?.post(tap: .cghidEventTap)
+        Thread.sleep(forTimeInterval: 0.03)
         // Moving the mouse mid-scroll leaves it with the user.
-        if !waitStill(0.03) { fail("You moved the mouse, so I stopped.", "taken_over") }
+        if let now = pointerLocation(), hypot(now.x - target.x, now.y - target.y) > 40 {
+            fail("You moved the mouse, so I stopped.", "taken_over")
+        }
     }
     Thread.sleep(forTimeInterval: 0.12)
     restorePointer(home)
     emit(["success": true])
+
+case "pointer":
+    guard let now = pointerLocation() else { fail("I cannot read the pointer.") }
+    emit(["success": true, "home": [Double(now.x), Double(now.y)]])
+
+case "title":
+    requireTrust()
+    guard let pid = number("pid") else { fail("No app was given.") }
+    let front = attribute(AXUIElementCreateApplication(pid_t(pid)), kAXFocusedWindowAttribute) as! AXUIElement?
+    emit(["success": true, "title": front.map { text($0, kAXTitleAttribute) } ?? ""])
+
+case "glide":
+    // Scrolls smoothly for a moment and reports whether the page still moved. With "keep"
+    // the pointer stays over the page, so the next call can carry straight on.
+    requireTrust()
+    guard let pid = number("pid"), let seconds = number("seconds") else { fail("No scroll was given.") }
+    let saved = (input["home"] as? [NSNumber]).map { CGPoint(x: $0[0].doubleValue, y: $0[1].doubleValue) }
+    if seconds <= 0 {
+        restorePointer(saved)
+        emit(["success": true])
+        break
+    }
+    AXUIElementSetAttributeValue(AXUIElementCreateApplication(pid_t(pid)), "AXEnhancedUserInterface" as CFString,
+                                 kCFBooleanTrue)
+    guard let (root, view) = scrollArea(pid: pid_t(pid)) else { fail("I cannot find a page to scroll.") }
+    let target = CGPoint(x: view.midX, y: view.midY)
+    let continuing = input["continuing"] as? Bool == true
+    if continuing, let now = pointerLocation(), hypot(now.x - target.x, now.y - target.y) > 40 {
+        fail("You moved the mouse, so I stopped.", "taken_over")
+    }
+    if !belongs(target, to: pid_t(pid)) { fail("Something else is covering that window.", "covered") }
+    if !continuing, !waitStill(number("travel") ?? 0) { fail("You moved the mouse, so I stopped.", "taken_over") }
+    guard let home = saved ?? pointerLocation() else { fail("I cannot read the pointer.") }
+    let before = landmarks(root, within: view)
+    movePointer(to: target)
+    Thread.sleep(forTimeInterval: 0.06)
+    let up = (input["direction"] as? String) == "up"
+    let perTick = max(1, Int32((number("speed") ?? 360) / 60))
+    for _ in 0..<Int(min(seconds, 6) * 60) {
+        let event = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1, wheel1: up ? perTick : -perTick,
+                            wheel2: 0, wheel3: 0)
+        event?.location = target
+        event?.post(tap: .cghidEventTap)
+        Thread.sleep(forTimeInterval: 1.0 / 60)
+        if let now = pointerLocation(), hypot(now.x - target.x, now.y - target.y) > 40 {
+            fail("You moved the mouse, so I stopped.", "taken_over")
+        }
+    }
+    Thread.sleep(forTimeInterval: 0.35)
+    // Scrolling carries things a long way or out of existence; banners stay put and
+    // animations only nudge. Headers that never move must not hide a real scroll.
+    let travelled = CGFloat(min(80, (number("speed") ?? 360) * seconds * 0.25))
+    let shifted = before.filter { item in frame(item.0).map { abs($0.minY - item.1) > travelled } ?? true }.count
+    let moved = before.isEmpty || shifted >= 2
+    if input["keep"] as? Bool != true { restorePointer(home) }
+    emit(["success": true, "moved": moved, "sampled": before.count, "shifted": shifted,
+          "home": [Double(home.x), Double(home.y)]])
 
 case "ocr":
     guard let path = input["path"] as? String else { fail("No picture was given.") }
