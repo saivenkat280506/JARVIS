@@ -6,17 +6,8 @@ AI-powered desktop assistant built with **Tauri (Rust)** + **Python backend** + 
 
 ## Screenshots
 
-### Standby
-![JARVIS Standby](screenshots/01_jarvis_standby.png)
-
-### User Voice / Shimmer
-![User Voice Shimmer](screenshots/02_user_voice_shimmer.png)
-
-### Streaming / Speaking
-![Streaming Speaking](screenshots/03_jarvis_streaming_speaking.png)
-
-### Workspace Chat Panel
-![Workspace Chat Panel](screenshots/04_workspace_chat_panel.png)
+### Current Console
+![JARVIS Console](screenshots/01_jarvis_standby.png)
 
 ## Features
 
