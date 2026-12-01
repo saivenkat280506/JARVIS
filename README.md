@@ -9,6 +9,23 @@ AI-powered desktop assistant built with **Tauri (Rust)** + **Python backend** + 
 ### Current Console
 ![JARVIS Console](screenshots/01_jarvis_standby.png)
 
+## Demos
+
+Recorded with Recordly on macOS from the running app, with typed commands.
+[Watch the full walkthrough (MP4)](docs/demos/jarvis_walkthrough.mp4).
+
+### Web search with sources
+![A question answered from the web, with source links](docs/demos/01_web_search.gif)
+
+### Instant answers
+![A calculation and a joke](docs/demos/02_instant_answers.gif)
+
+### Computer use
+![JARVIS pressing Calculator's keys with its own cursor and a live task card](docs/demos/03_computer_use.gif)
+
+### Confirmation before risky actions
+![A Delete press held for approval, then cancelled](docs/demos/04_confirm_cancel.gif)
+
 ## Features
 
 - Voice input and text-to-speech output
