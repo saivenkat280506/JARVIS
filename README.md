@@ -9,6 +9,12 @@ AI-powered desktop assistant built with **Tauri (Rust)** + **Python backend** + 
 ### Current Console
 ![JARVIS Console](screenshots/01_jarvis_standby.png)
 
+### Voice Screen
+![Full-screen voice mode with the orb, the question and the spoken reply](screenshots/02_voice_screen.png)
+
+### Cursor and Screen Effects
+![Picker for eight cursor colours, screen edge lighting and an on-screen preview](screenshots/03_cursor_picker.png)
+
 ## Demos
 
 Recorded with Recordly on macOS from the running app, with typed commands.
