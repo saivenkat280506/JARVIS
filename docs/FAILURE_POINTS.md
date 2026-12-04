@@ -13,6 +13,9 @@ the running app on one Mac with Google Chrome, using typed commands.
 | Search boxes (`is_search_field`) | A box whose name starts with "Search" but sends something would have Return pressed without asking | Search boxes are recognised by name |
 | Native apps | Return in a non-messaging Mac app is pressed when you ask, with no confirmation | Only browsers and messaging apps are guarded |
 | Spoken approval | Anyone who says "Jarvis, confirm" within 60 seconds approves the pending action | There is no voice identification |
+| Sending a WhatsApp message | For a message JARVIS has read back, a plain "yes" or "send it" from anyone in the room, after the read-back has played, sends it within 90 seconds | That one approval was made easier on purpose; the read-back and the send-time checks remain |
+| WhatsApp chat check (`hands.chat_is_with`) | If the deep link fails to switch chats and another chat has exactly the same name, the check passes. If WhatsApp shows a name differently from the saved contact, or its layout puts the message box in the left 42% of the window, nothing is sent | The header must equal the full name, or be a phone number with the same last ten digits; the layout is not known for certain |
+| WhatsApp send from a typed "yes" | Typing the approval brings WhatsApp back to the front before the checks | Otherwise a typed approval could never pass the "WhatsApp is in front" check |
 
 ## The local API has no password
 

@@ -98,8 +98,16 @@ def run_protocol(name: str) -> Dict[str, Any]:
 
 
 def remember(fact: str) -> Dict[str, Any]:
-    added = default_memory_store.add(fact)
-    return {"success": True, "message": "Remembered." if added else "I already knew that."}
+    try:
+        outcome = default_memory_store.update(fact)
+    except ValueError as exc:      # nothing to keep, or a secret that must not be kept
+        return {"success": False, "error": str(exc)}
+    if not outcome["added"]:
+        return {"success": True, "message": "I already knew that."}
+    if outcome["replaced"]:
+        return {"success": True, "message": "Updated. I have replaced what I knew before.",
+                "replaced": outcome["replaced"]}
+    return {"success": True, "message": "Remembered."}
 
 
 def recall() -> Dict[str, Any]:
@@ -110,6 +118,9 @@ def forget(keyword: str) -> Dict[str, Any]:
     removed = default_memory_store.forget(keyword)
     if not removed:
         return {"success": False, "error": "Nothing in memory matches that."}
+    if len(removed) > 1:
+        return {"success": False, "matches": removed,
+                "error": f"Several facts match, so nothing was deleted: {'; '.join(removed[:5])}"}
     return {"success": True, "forgotten": removed}
 
 
@@ -287,7 +298,7 @@ def register_jarvis_tools(registry: ToolRegistry) -> ToolRegistry:
         ("remember", "Save a lasting fact about the user when asked to remember it.",
          schema("fact", "string", "The fact, as one short sentence"), remember, RememberArgs, safe),
         ("recall", "List everything remembered about the user.", empty, recall, NoArgs, read),
-        ("forget", "Delete remembered facts containing a keyword, only when the user asks.",
+        ("forget", "Delete the one remembered fact containing a keyword, only when the user asks.",
          schema("keyword", "string", "Word identifying the fact"), forget, ForgetArgs, safe),
     ]
     for name, description, params, handler, model, safety in specs:

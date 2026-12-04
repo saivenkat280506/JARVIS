@@ -102,6 +102,8 @@ document.addEventListener("DOMContentLoaded", () => {
       requireName: requireName || hud.musicPlaying(),
       expectingCommand: Date.now() < current.expectUntil,
       needsApproval: core.needsApproval(),
+      // Never for words begun while JARVIS was still working or speaking.
+      readBackHeard: !talkedOver && !core.isSpeaking() && core.readBackHeard(),
       expectingAnswer: core.awaitingAnswer(),
     });
     const echo = justSpoke && action.type === "command" && isEcho(transcript, spoken);

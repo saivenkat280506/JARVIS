@@ -17,13 +17,15 @@ import time
 from datetime import datetime
 from typing import Any, AsyncIterator, Callable, Dict, List, Optional
 
-from agent import live, router, web
+from agent import live, memory_intents, router, search_intents, sending, web
 from agent.file_intents import file_intent
 from agent.operator import operate
 from agent.persona import build_chat_prompt, build_research_prompt
 from config.settings import settings
+from storage import memory as remembered
+from storage.memory import default_memory_store
 from storage.tasks import TaskStatus
-from tools import browsing, files, hands
+from tools import browsing, files, hands, messaging
 from tools.overlay import overlay
 
 logger = logging.getLogger(__name__)
@@ -77,6 +79,8 @@ _WEB_YES = re.compile(
 _SAYS_INSTALLED = re.compile(r"\b(?:installed|(?:on|in) (?:the |my )?dock|i (?:do )?have (?:it|that|the app)|"
                              r"it(?:'s| is) there)\b", re.I)
 _SCREEN_TOOLS = {"ui_click", "ui_type", "ui_key", "ui_scroll", "ui_look"}
+# Spoken WhatsApp requests: typed into the chat, read back, and sent only on a yes.
+_MESSAGE_TOOLS = {"whatsapp_message", "whatsapp_intro", "whatsapp_write"}
 _FILE_TOOLS = {"search_files", "list_folder", "open_result", "reveal_result", "open_file",
                "create_file", "create_folder"}
 # Instant actions only the voice path needs, so they stay out of the agent's tool list.
@@ -85,6 +89,8 @@ _LOCAL_TOOLS: Dict[str, Callable[..., Dict[str, Any]]] = {
     "open_result": files.open_result,
     "reveal_result": files.reveal_result,
     "list_installed_apps": lambda: {"success": True, "apps": router.installed_apps()},
+    "find_contact": messaging.find_contact,
+    "find_app": lambda name: search_intents.found_app(name, router.match_app),
     "ui_click": hands.click,
     "ui_type": hands.type_words,
     "ui_key": hands.press_keys,
@@ -260,7 +266,8 @@ def describe_result(tool: str, args: Dict[str, Any], result: Dict[str, Any]) -> 
     if tool == "create_reminder":
         return f"I will remind you to {args['text'][0].lower() + args['text'][1:]} {args['due_time']}."
     fixed = {
-        "remember": f"Noted, {title}.",
+        "remember": (str(payload["message"]) if isinstance(payload, dict) and payload.get("replaced")
+                     else f"Noted, {title}."),
         "open_application": str(payload.get("message", "")).replace("Opened", "Opening") if isinstance(payload, dict) else "Opening it.",
         "play_music": "Playing your music.",
         "pause_music": "Music paused.",
@@ -282,8 +289,9 @@ class Brain:
     def __init__(self, client: Any, registry_factory: Callable[[], Any],
                  runtime_factory: Callable[..., Any], conversations: Any, tasks: Any,
                  approvals: Any, facts: List[str], protocols: List[str],
-                 system_prompt: str) -> None:
+                 system_prompt: str, memory: Any = None) -> None:
         self.client = client
+        self.memory = memory or default_memory_store
         self.registry_factory = registry_factory
         self.runtime_factory = runtime_factory
         self.conversations = conversations
@@ -330,13 +338,24 @@ class Brain:
 
     def _home_city(self) -> Optional[str]:
         for fact in reversed(self.facts):
-            match = re.search(r"\b(?:live[sd]? in|based in|home(?: city| town)? is|city is|from)\s+([A-Z][A-Za-z .'-]+?)(?:[.,]|$)", fact)
+            match = re.search(r"\b(?:live[sd]? in|based in|moved to|home(?: city| town)? is|city is|from)\s+([A-Z][A-Za-z .'-]+?)(?:[.,]|$)", fact)
             if match:
                 return match.group(1).strip()
         return None
 
     # -- the turn -------------------------------------------------------------
     async def respond(self, text: str, conv: str, heard: Optional[str] = None) -> AsyncIterator[Event]:
+        # A message waiting to be sent is used by this reply or not at all.
+        held = sending.take(conv)
+        if held and sending.is_yes(text):
+            async for event in self._send_held(held, conv, text):
+                yield event
+            return
+        if held and sending.is_no(text):
+            async for event in self._cancel_held(held, conv, text):
+                yield event
+            return
+
         if self._approval_waiting(conv):
             self.context = self._history(conv)
             async for event in self._act(text, conv):
@@ -358,6 +377,14 @@ class Brain:
                 self._remember_turn(conv, text, reply)
                 yield _say(reply)
                 return
+
+        if call := memory_intents.memory_intent(request, self.facts):
+            self.context = []
+            async for event in self._instant(request, conv, text, calls=[call]):
+                yield event
+            return
+        # "Message my project partner" names whoever the user said that is.
+        request = self._with_people(request)
 
         mode = live.mode_command(request)
         if mode == "on" or (mode == "off" and live.current(conv)):
@@ -390,9 +417,8 @@ class Brain:
                 yield event
             return
 
-        if _last_route.get(conv) == "message" and re.fullmatch(
-                r"(?:yes,? )?(?:send(?: it| the message| that)?(?: now)?|confirm)[.! ]*", request, re.I):
-            reply = f"I leave sending to you, {settings.user_title}. Press Return in WhatsApp."
+        if _last_route.get(conv) == "message" and sending.is_yes(text):
+            reply = f"Nothing is waiting to be sent, {settings.user_title}. Ask me to write the message again."
             self._remember_turn(conv, text, reply)
             yield _say(reply)
             return
@@ -405,7 +431,7 @@ class Brain:
             return
 
         # "Open it" only means a file straight after one was listed or made.
-        if _last_route.get(conv) == "files" and (found := file_intent(request, after_listing=True)):
+        if _last_route.get(conv) == "files" and (found := file_intent(request, after_listing=True, match_app=router.match_app)):
             self.context = []
             async for event in self._instant(request, conv, text, calls=[found]):
                 yield event
@@ -480,8 +506,20 @@ class Brain:
 
     async def _instant(self, request: str, conv: str, said: str,
                        calls: Optional[List[router.Call]] = None) -> AsyncIterator[Event]:
-        yield {"type": "route", "route": "instant"}
         calls = calls or router.fast_intents(request, self.protocols) or []
+        if len(calls) == 1 and calls[0]["tool"] in _MESSAGE_TOOLS:
+            async for event in self._message(calls[0], conv, said):
+                yield event
+            return
+        looked_up = None
+        if len(calls) == 1 and calls[0]["tool"] == "find_contact" and search_intents.may_be_public(request):
+            # "Find Apple's phone number": with no such contact, it is a question for the web.
+            looked_up = await asyncio.to_thread(_LOCAL_TOOLS["find_contact"], **calls[0]["args"])
+            if looked_up.get("unknown"):
+                async for event in self._search(request, conv, said):
+                    yield event
+                return
+        yield {"type": "route", "route": "instant"}
         tools = {c["tool"] for c in calls}
         if tools == {"repeat_last"}:
             last = next((m["content"] for m in reversed(self._history(conv)) if m["role"] == "assistant"), "")
@@ -493,8 +531,7 @@ class Brain:
             self._remember_turn(conv, said, joke)
             yield _say(joke)
             return
-        _last_route[conv] = ("message" if "whatsapp_message" in tools
-                             else "files" if tools & _FILE_TOOLS else "instant")
+        _last_route[conv] = "files" if tools & _FILE_TOOLS else "instant"
         registry, replies, opened = None, [], ""
         on_screen = False
         working_in = ""       # where computer mode should carry on
@@ -509,8 +546,8 @@ class Brain:
                     task = hands.claim()
                     ticket = await asyncio.to_thread(overlay.begin, call["args"].get("app", ""))
                     yield {"type": "control", "state": "start", "app": call["args"].get("app", "")}
-                if local := _LOCAL_TOOLS.get(call["tool"]):
-                    payload = await asyncio.to_thread(local, **call["args"])
+                if local := self._own_tools().get(call["tool"]) or _LOCAL_TOOLS.get(call["tool"]):
+                    payload = looked_up or await asyncio.to_thread(local, **call["args"])
                     result = {"success": payload.get("success"), "result": payload, "error": payload.get("error")}
                 else:
                     registry = registry or self.registry_factory()
@@ -562,6 +599,162 @@ class Brain:
                 hands.halt(task)
                 overlay.end("stopped", ticket=ticket)
         self._remember_turn(conv, said, " ".join(replies))
+
+    def _own_tools(self) -> Dict[str, Callable[..., Dict[str, Any]]]:
+        """Instant actions that answer from this user's memory."""
+        return {"recall_memory": lambda **args: memory_intents.recall(self.facts, **args),
+                "forget_memory": lambda phrase: memory_intents.forget(self.memory, phrase)}
+
+    def _with_people(self, request: str) -> str:
+        """Put the name in place of "my project partner" in a message request."""
+        if not self.facts or not re.search(r"\b(?:message|text|send|tell|whats ?app|ping|let|introduc\w*)\b",
+                                           request, re.I):
+            return request
+        for found in re.finditer(r"\bmy ((?:[a-z]+ ){0,3}[a-z]+)", request, re.I):
+            words = found.group(1).split()
+            for size in range(len(words), 0, -1):
+                relation = " ".join(words[:size])
+                if name := remembered.person_for(relation, self.facts):
+                    candidate = request[:found.start()] + name + request[found.start(1) + len(relation):]
+                    # Only where the relation is who the message goes to: never in its words,
+                    # and never in a question that would send the name to a web search.
+                    call = router.send_intent(candidate) or router.message_intent(candidate)
+                    if call and call["args"].get("contact", "").lower() == name.lower():
+                        return candidate
+                    return request
+        return request
+
+    async def _write_message(self, name: str, brief: str) -> str:
+        """A short message written by the model from the user's brief. Shown in full before sending."""
+        messages = [
+            {"role": "system", "content": f"You write one short WhatsApp message that the user will send to {name}. "
+                                          "Write it in the user's own voice, in one to three plain sentences. "
+                                          "Reply with only the message: no quotation marks, no placeholders in "
+                                          "brackets, no signature and no explanation."},
+            {"role": "user", "content": f"Write a message to {name}, {brief}."},
+        ]
+        try:
+            pieces = [piece async for piece in self.client.stream_chat(messages, options={"num_predict": 160})]
+        except Exception:
+            logger.warning("Could not write the message", exc_info=True)
+            return ""
+        text = "".join(pieces).split("</think>")[-1]
+        # A placeholder such as [your name] means the model did not finish the job.
+        return "" if re.search(r"[\[\]{}<>]", text) else text
+
+    async def _message(self, call: router.Call, conv: str, said: str) -> AsyncIterator[Event]:
+        """Type a WhatsApp message into the contact's chat, read it back and wait for a yes."""
+        yield {"type": "route", "route": "act"}
+        _last_route[conv] = "message"
+        title = settings.user_title
+        tool, args = call["tool"], call["args"]
+        contact = str(args.get("contact", "")).strip()
+        if contact.lower().startswith("my "):
+            reply = (f"I do not know who your {contact[3:]} is yet, {title}. "
+                     f"Tell me their name, and I will remember it.")
+            self._remember_turn(conv, said, reply)
+            yield _say(reply)
+            return
+        yield {"type": "status", "text": f"Finding {contact}"}
+        found = await asyncio.to_thread(messaging.resolve_contact, contact)
+        if not found.get("success"):
+            reply = found.get("error") or f"I could not find {contact}."
+            self._remember_turn(conv, said, reply)
+            yield _say(reply)
+            return
+        name, number = found["name"], found["number"]
+        if tool == "whatsapp_intro":
+            text = sending.introduction(name, remembered.user_name(self.facts))
+        elif tool == "whatsapp_write":
+            yield {"type": "status", "text": f"Writing to {name}"}
+            text = await self._write_message(name, str(args.get("brief", "")))
+        else:
+            text = str(args.get("message", ""))
+        text = sending.clean_text(text)
+        if not text:
+            reply = f"I could not write that message properly, {title}, so I have not typed anything."
+            self._remember_turn(conv, said, reply)
+            yield _say(reply)
+            return
+        task, ticket, on_screen = hands.claim(), None, True
+        try:
+            ticket = await asyncio.to_thread(overlay.begin, hands.WHATSAPP, f"Writing to {name}")
+            yield {"type": "control", "state": "start", "app": hands.WHATSAPP}
+            result = await asyncio.to_thread(hands.prepare_whatsapp_draft, name, number, text)
+            ok = bool(result.get("success"))
+            yield {"type": "tool", "tool": "whatsapp_draft", "args": {"contact": name}, "ok": ok}
+            on_screen = False
+            if not ok:
+                reply = result.get("error") or "I could not type the message. Nothing was sent."
+                yield _close_screen("stopped", reply, ticket=ticket)
+                self._remember_turn(conv, said, reply)
+                yield _say(reply)
+                return
+            typed = result["draft"]
+            sending.hold(conv, name, number, typed)
+            yield _close_screen("waiting", ticket=ticket)
+        finally:
+            if on_screen:  # interrupted part way
+                hands.halt(task)
+                overlay.end("stopped", ticket=ticket)
+        # Never "send it" or "yes" here: the microphone would hear it as an answer.
+        # Said first, so it is never heard as part of the message.
+        note = "I replaced an unsent draft that was there. " if result.get("replaced_draft") else ""
+        reply = f"{note}I have written this to {name} in WhatsApp: {typed} Shall I send this?"
+        self._remember_turn(conv, said, reply)
+        yield _say(reply)
+        yield {"type": "approval", "kind": "message"}
+
+    async def _send_held(self, held: Dict[str, Any], conv: str, said: str) -> AsyncIterator[Event]:
+        """Send the one message the user has just approved, after checking it again."""
+        yield {"type": "route", "route": "act"}
+        _last_route[conv] = "message"
+        if held["expired"]:
+            reply = f"That message waited too long, so I did not send it, {settings.user_title}. Ask me again."
+            self._remember_turn(conv, said, reply)
+            yield _say(reply)
+            return
+        task, ticket, on_screen = hands.claim(), None, True
+
+        def send() -> Dict[str, Any]:
+            # Recorded in the worker thread, which runs on even if the reply is interrupted.
+            try:
+                outcome = hands.send_whatsapp_draft(held["contact"], held["number"], held["text"])
+            except Exception:
+                logger.warning("Sending failed", exc_info=True)
+                outcome = {"success": False, "error": hands.UNCONFIRMED}
+            said_back = outcome.get("message") if outcome.get("success") else outcome.get("error")
+            self._remember_turn(conv, said, said_back or "Nothing was sent.")
+            return outcome
+
+        try:
+            ticket = await asyncio.to_thread(overlay.begin, hands.WHATSAPP, "Sending")
+            yield {"type": "control", "state": "start", "app": hands.WHATSAPP}
+            result = await asyncio.to_thread(send)
+            ok = bool(result.get("success"))
+            reply = (result.get("message") if ok else result.get("error")) or "Nothing was sent."
+            yield {"type": "tool", "tool": "whatsapp_send", "args": {"contact": held["contact"]}, "ok": ok}
+            yield {"type": "control", "state": "step", "text": reply, "ok": ok}
+            on_screen = False
+            yield _close_screen("done" if ok else "stopped", conv=conv, ticket=ticket)
+        finally:
+            if on_screen:  # interrupted part way
+                hands.halt(task)
+                overlay.end("stopped", ticket=ticket)
+        yield _say(reply)
+
+    async def _cancel_held(self, held: Dict[str, Any], conv: str, said: str) -> AsyncIterator[Event]:
+        yield {"type": "route", "route": "act"}
+        _last_route[conv] = "instant"
+        cleared = {"success": False}
+        if not held["expired"]:
+            hands.claim()
+            cleared = await asyncio.to_thread(hands.clear_whatsapp_draft, held["contact"], held["number"],
+                                              held["text"])
+        extra = " I have cleared the message box." if cleared.get("success") else ""
+        reply = f"Cancelled, {settings.user_title}. Nothing was sent.{extra}"
+        self._remember_turn(conv, said, reply)
+        yield _say(reply)
 
     def _app_follow_up(self, request: str, conv: str) -> Optional[router.Call]:
         """Replies that only make sense after an app was just named."""
@@ -879,7 +1072,8 @@ class Brain:
             if len(history) < 2:
                 yield _say(f"There is nothing for me to continue, {settings.user_title}.")
                 return
-            messages = [{"role": "system", "content": build_chat_prompt(self.facts)}, history[-2]]
+            messages = [{"role": "system", "content": build_chat_prompt(self.facts, query=history[-2]["content"])},
+                        history[-2]]
             partial = heard or history[-1]["content"]
         prompt = [*messages, {"role": "assistant", "content": partial},
                   {"role": "user", "content": "You were interrupted. Continue from exactly where you "
@@ -890,7 +1084,7 @@ class Brain:
     async def _chat(self, request: str, conv: str, said: str) -> AsyncIterator[Event]:
         yield {"type": "route", "route": "chat"}
         _last_route[conv] = "chat"
-        messages = [{"role": "system", "content": build_chat_prompt(self.facts)},
+        messages = [{"role": "system", "content": build_chat_prompt(self.facts, query=request)},
                     *self.context, {"role": "user", "content": request}]
         async for event in self._stream_model(messages, conv, said, 350):
             yield event

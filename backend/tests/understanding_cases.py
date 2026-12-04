@@ -231,3 +231,34 @@ UNSEEN = [
     ("When was it built", "search", ("What is the Taj Mahal?", "A marble mausoleum in Agra.")),
     ("What about Delhi", "search|weather", ("Population of Mumbai", "About 21 million.")),
 ]
+
+# What "search", "find" and "look up" mean: a file, an app, a contact, a website, or the web.
+# Written for the search resolver; new wording only, none tuned against the others.
+SEARCH = [
+    ("Find my tax return in documents", "search_files", None),
+    ("Search for the PDF called lecture notes", "search_files", None),
+    ("Look for my passport scan in downloads", "search_files", None),
+    ("Find and open my cover letter", "open_file", None),
+    ("Locate the budget sheet and open it", "open_file", None),
+    ("Find the files I edited yesterday", "search_files", None),
+    ("Search for the Notes app", "find_app", None),
+    ("Find the Calculator application", "find_app", None),
+    ("Look for Spotify", "find_app", None),
+    ("Find Safari", "find_app", None),
+    ("Find Meera in my contacts", "find_contact", None),
+    ("Look up Arjun's phone number", "find_contact", None),
+    ("Search my contacts for Devika", "find_contact", None),
+    ("Find the contact named Rohan Mehta", "find_contact", None),
+    ("Look up the GitHub website", "open_website", None),
+    ("Find the YouTube homepage", "open_website|search", None),
+    ("Search for wikipedia.org", "open_website", None),
+    ("Look up the LinkedIn site", "open_website", None),
+    ("Search for the best budget headphones", "search", None),
+    ("Look up how black holes form", "search", None),
+    ("Find out who discovered penicillin", "search", None),
+    ("Search the history of the Eiffel Tower", "search", None),
+    ("Look up the population of Canada", "search", None),
+    ("Can you search for cheap flights to Goa", "search", None),
+    ("Find me information about solar panels", "search", None),
+    ("Look up the meaning of serendipity", "search", None),
+]

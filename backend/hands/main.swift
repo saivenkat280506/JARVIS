@@ -221,6 +221,74 @@ func focused(pid: pid_t) -> [String: Any] {
             "search": text(element, kAXSubroleAttribute) == "AXSearchField"]
 }
 
+/// Whether this process is WhatsApp. Its name carries an invisible direction mark.
+func isWhatsApp(_ pid: pid_t) -> Bool {
+    guard let running = NSRunningApplication(processIdentifier: pid) else { return false }
+    let name = (running.localizedName ?? "").replacingOccurrences(of: "\u{200E}", with: "").lowercased()
+    return (running.bundleIdentifier ?? "").lowercased().contains("whatsapp") || name == "whatsapp"
+}
+
+/// For the approved-send check only: the focused box's text and the texts that may name the
+/// open chat. Refuses any app but WhatsApp and any password field. Nothing here is logged.
+func chat(pid: pid_t) -> [String: Any] {
+    let app = AXUIElementCreateApplication(pid)
+    AXUIElementSetMessagingTimeout(app, 1.0)
+    AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+    var box: [String: Any] = ["role": "", "secure": false, "value": ""]
+    if let value = attribute(app, kAXFocusedUIElementAttribute) {
+        let element = value as! AXUIElement
+        if isSecure(element) { fail("That is a password field.", "secure") }
+        let role = text(element, kAXRoleAttribute)
+        box["role"] = role
+        box["search"] = text(element, kAXSubroleAttribute) == "AXSearchField"
+        box["label"] = text(element, kAXDescriptionAttribute)
+        if role == "AXTextArea" || role == "AXTextField" || role == "AXComboBox" {
+            // Read whole, not through text(), which shortens and joins lines.
+            box["value"] = String(((attribute(element, kAXValueAttribute) as? String) ?? "").prefix(2000))
+            // Some boxes report their grey hint as their value while empty.
+            box["placeholder"] = text(element, "AXPlaceholderValue")
+        }
+        if let place = frame(element) {
+            box["x"] = Double(place.minX)
+            box["y"] = Double(place.minY)
+            box["w"] = Double(place.width)
+            box["h"] = Double(place.height)
+        }
+    }
+    var texts: [[String: Any]] = []
+    var bounds: [String: Double] = [:]
+    if let window = attribute(app, kAXFocusedWindowAttribute) as! AXUIElement? {
+        if let place = frame(window) {
+            bounds = ["x": Double(place.minX), "y": Double(place.minY), "width": Double(place.width),
+                      "height": Double(place.height)]
+        }
+        let title = text(window, kAXTitleAttribute)
+        if !title.isEmpty { texts.append(["text": title, "title": true]) }
+        let top = frame(window).map { $0.minY + max(160, $0.height * 0.3) } ?? .infinity
+        var queue = children(window)
+        var index = 0
+        let deadline = Date().addingTimeInterval(2)
+        while index < queue.count && index < 3000 && texts.count < 150 && Date() < deadline {
+            let element = queue[index]
+            index += 1
+            let role = text(element, kAXRoleAttribute)
+            if role == "AXTextArea" || role == "AXTextField" || role == "AXComboBox" { continue }
+            if let place = frame(element), place.minY <= top,
+               role == "AXStaticText" || role == "AXHeading" || role == "AXButton" || role == "AXGroup" {
+                for name in [kAXValueAttribute, kAXTitleAttribute, kAXDescriptionAttribute] {
+                    let found = text(element, name)
+                    if !found.isEmpty {
+                        texts.append(["text": found, "x": Double(place.midX), "y": Double(place.midY)])
+                        break
+                    }
+                }
+            }
+            queue += children(element)
+        }
+    }
+    return ["focused": box, "window": bounds, "texts": texts]
+}
+
 // MARK: - Smooth scrolling
 
 /// The part of the front window that scrolls: the largest web page in it, or else the window.
@@ -374,6 +442,14 @@ case "focused":
     requireTrust()
     guard let pid = number("pid") else { fail("No app was given.") }
     emit(["success": true, "focused": focused(pid: pid_t(pid))])
+
+case "chat":
+    requireTrust()
+    guard let pid = number("pid") else { fail("No app was given.") }
+    if !isWhatsApp(pid_t(pid)) { fail("I only read the open chat in WhatsApp.", "refused") }
+    var reply = chat(pid: pid_t(pid))
+    reply["success"] = true
+    emit(reply)
 
 case "click":
     requireTrust()

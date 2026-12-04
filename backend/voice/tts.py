@@ -22,6 +22,7 @@ import soundfile as sf
 import torch
 
 from config.settings import settings
+from voice.speech_text import spoken_forms, strip_markup
 
 logger = logging.getLogger(__name__)
 
@@ -97,6 +98,11 @@ def sanitize_text_for_speech(raw_text: str) -> str:
 
 
 
+def prepare_for_speech(raw_text: str) -> str:
+    """The exact words handed to the voice. Safe to apply twice."""
+    return spoken_forms(sanitize_text_for_speech(strip_markup(raw_text or "")))
+
+
 class TextToSpeechEngine:
     """Local Text-to-Speech Engine backed by Pocket TTS."""
 
@@ -158,7 +164,7 @@ class TextToSpeechEngine:
         Returns:
             tuple[np.ndarray, int, float]: (audio_samples, sample_rate, latency_sec)
         """
-        clean_text = sanitize_text_for_speech(text)
+        clean_text = prepare_for_speech(text)
         if not clean_text:
             return np.zeros(0, dtype=np.float32), self.sample_rate, 0.0
 
@@ -186,7 +192,7 @@ class TextToSpeechEngine:
 
     def stream_pcm(self, text: str, stop: threading.Event) -> Iterator[bytes]:
         """Yield 16-bit mono audio as it is generated; set stop to cancel."""
-        clean_text = sanitize_text_for_speech(text)
+        clean_text = prepare_for_speech(text)
         if not clean_text:
             return
         with self._lock:
@@ -207,7 +213,7 @@ class TextToSpeechEngine:
         Returns:
             TTSResult: Details on synthesis latency, audio duration, and playback status.
         """
-        clean_text = sanitize_text_for_speech(text)
+        clean_text = prepare_for_speech(text)
         if not clean_text:
             return TTSResult(
                 text=text,
@@ -217,7 +223,7 @@ class TextToSpeechEngine:
             )
 
         try:
-            audio_np, sr, latency_sec = self.synthesize(clean_text)
+            audio_np, sr, latency_sec = self.synthesize(text)
             if len(audio_np) == 0:
                 return TTSResult(
                     text=clean_text,

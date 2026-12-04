@@ -216,6 +216,19 @@ async def _exit_when_orphaned(parent_pid: int, interval: float = 2.0) -> None:
     os.kill(os.getpid(), signal.SIGTERM)
 
 
+async def _prepare_voice() -> None:
+    """Load the voice in the background so the first spoken reply does not wait for it."""
+    global _tts_engine
+    try:
+        async with _tts_load_lock:
+            if _tts_engine is None:
+                from voice.tts import TextToSpeechEngine
+                _tts_engine = TextToSpeechEngine()
+            await asyncio.to_thread(lambda: _tts_engine.model)
+    except Exception:
+        logger.warning("The voice could not be preloaded; it will be retried on first use.", exc_info=True)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """FastAPI lifespan context manager for startup and graceful shutdown."""
@@ -227,9 +240,12 @@ async def lifespan(app: FastAPI):
     watchdog = asyncio.create_task(_exit_when_orphaned(int(parent))) if parent.isdigit() else None
     # Under the desktop app, build the screen helper now so the first click is quick.
     helper_build = asyncio.create_task(asyncio.to_thread(hands.warm_up)) if parent.isdigit() else None
+    voice_load = asyncio.create_task(_prepare_voice()) if parent.isdigit() else None
     try:
         yield
     finally:
+        if voice_load and not voice_load.done():
+            voice_load.cancel()
         if watchdog and not watchdog.done() and not _is_shutting_down:
             watchdog.cancel()
         await scheduler.stop()
@@ -379,14 +395,17 @@ class SpeakRequest(BaseModel):
 def _speech_vocabulary() -> str:
     """Names the recogniser should expect: remembered facts and data/vocabulary.txt."""
     words: List[str] = []
-    for fact in default_memory_store.all():
-        words += [w for w in re.findall(r"\b[A-Z][A-Za-z]{2,}\b", fact["fact"]) if w not in ("The", "User")]
     try:
         words += (settings.data_dir / "vocabulary.txt").read_text(encoding="utf-8").split("\n")
     except OSError:
         pass
     words += [name.title() for name in saved_contacts()]
+    # Remembered facts rank below the names above, so the cap never crowds those out.
+    for fact in default_memory_store.all():
+        words += [w for w in re.findall(r"\b[A-Z][A-Za-z]{2,}\b", fact["fact"]) if w not in ("The", "User")]
     unique = list(dict.fromkeys(w.strip() for w in words if w.strip()))[:25]
+    # A long prompt loses its beginning, so the most important names are listed last.
+    unique.reverse()
     terms = list(dict.fromkeys(_COMMON_TERMS + unique))
     # Command words come last, where they weigh most; names now on screen join them.
     on_screen = "".join(f"{name}, " for name in live.screen_names()[:20])
