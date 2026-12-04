@@ -18,6 +18,7 @@ from urllib.parse import quote_plus
 
 from agent.file_intents import compose_request, file_intent  # noqa: F401 (used by brain)
 from agent.screen_intents import operate_request, screen_intent
+from agent.search_intents import search_intent
 
 
 @dataclass
@@ -341,7 +342,7 @@ def _single_intent(text: str, apps: List[str], protocols: List[str]) -> Optional
             what = original.group(0) if original else m.group("what")
             return _call("create_reminder", text=what[0].upper() + what[1:],
                          due_time=f"in {number} {m.group('when').split()[2]}")
-    m = re.fullmatch(r"remember (?:that )?((?:i |i'm |my ).{3,180})", t)
+    m = re.fullmatch(r"remember (?:that )?((?:i |i'm |my |[a-z][\w'-]*(?: [a-z][\w'-]*)? is my ).{3,180})", t)
     if m:
         return _call("remember", fact=text.strip().rstrip(".!?")[-len(m.group(1)):])
     m = re.fullmatch(r"(open(?: up)?|launch|start(?: up)?|switch (?:over )?to|fire up|bring up|pull up|go to|"
@@ -423,17 +424,58 @@ def message_intent(text: str) -> Optional[Call]:
     return None
 
 
+_WHO = r"(?P<name>my [a-z]+(?: [a-z]+){0,3}?|[^\W\d_][\w'-]*(?: [^\W\d_][\w'-]*){0,2}?)"
+_ABOUT_WORDS = r"(?P<how>asking|about|telling|inviting|reminding|thanking|wishing|congratulating|checking)"
+
+
+def send_intent(text: str) -> Optional[Call]:
+    """WhatsApp messages JARVIS writes himself: his introduction, or one written from a brief.
+
+    "Send your introduction to Asha on WhatsApp" -> whatsapp_intro.
+    "Send Asha a WhatsApp message asking about the meeting" -> whatsapp_write.
+    """
+    t = " ".join(text.split()).rstrip(" .!?")
+    t = re.sub(r"\s+(?:on|in|via|through|using|over) whats ?app\b", "", t, flags=re.I)
+    if re.search(r"\b(?:e-?mail|mail)\b", t, re.I):
+        return None
+    found = (re.fullmatch(rf"(?:send|share|give) (?:your|an|a|the) (?:short |quick )?(?:self[- ])?introduction "
+                          rf"to {_WHO}", t, re.I)
+             or re.fullmatch(rf"introduce yourself to {_WHO}(?= on| in|$)", t, re.I))
+    if found and found.group("name").split()[0].lower() not in _NOT_NAMES - {"my"}:
+        return _call("whatsapp_intro", contact=_capitalised(found.group("name")))
+    kind = r"(?:a |an )?(?:whats ?app )?(?:message|msg|text|note)"
+    found = (re.fullmatch(rf"(?:send|drop) {_WHO} {kind} {_ABOUT_WORDS}\b(?P<rest>.*)", t, re.I)
+             or re.fullmatch(rf"(?:send|drop) {kind} to {_WHO} {_ABOUT_WORDS}\b(?P<rest>.*)", t, re.I)
+             or re.fullmatch(rf"(?:message|text|whats ?app) {_WHO} {_ABOUT_WORDS}\b(?P<rest>.*)", t, re.I))
+    if found and found.group("name").split()[0].lower() not in _NOT_NAMES - {"my"} and found.group("rest").strip():
+        return _call("whatsapp_write", contact=_capitalised(found.group("name")),
+                     brief=f"{found.group('how').lower()}{found.group('rest')}".strip())
+    return None
+
+
+def _capitalised(name: str) -> str:
+    name = name.strip()
+    return name if name.lower().startswith("my ") else name[0].upper() + name[1:]
+
+
 def fast_intents(text: str, protocols: List[str], apps: Optional[List[str]] = None) -> Optional[List[Call]]:
     """Tool calls for a request made only of simple commands, otherwise None."""
     # Checked first, so an "and" inside a message or a file's text does not split it.
+    if written := send_intent(text):
+        return [written]
     if message := message_intent(text):
         return [message]
-    if found := file_intent(text):
+    # The installed apps are only read if the wording asks to find and open something.
+    if found := file_intent(text, match_app=lambda name: match_app(name, apps)):
         return [found]
     if compose_request(text):
         return None
     apps = installed_apps() if apps is None else apps
     matcher = lambda name: match_app(name, apps)  # noqa: E731
+    # "Find Asha in my contacts", "search for the Figma app", "look up the GitHub website".
+    # Weather and news keep their own routes, though Weather and News are also apps.
+    if not (_WEATHER.search(text) or _NEWS.search(text)) and (found := search_intent(text, matcher, website_for)):
+        return [found]
     if operate_request(text, matcher):
         return None
     # Words to be typed are taken whole, "and" included.
@@ -491,7 +533,8 @@ _SOCIAL = re.compile(
 _QUESTION_WORD = re.compile(r"\b(?:what|who|when|where|which|how)\b", re.I)
 _THINKING = re.compile(r"^(?:why|explain|how (?:do|can|should|would) (?:i|we|you))\b", re.I)
 _CHECKING = re.compile(r"\bis (?:that|this|it) (?:true|real|correct)\b", re.I)
-_SEARCH_VERB = re.compile(r"^(?:search|look up|google|find out|browse)\b", re.I)
+_SEARCH_VERB = re.compile(r"^(?:search|look up|google|find out|browse|look for|find (?:me )?(?:some |more )?"
+                          r"(?:information|info|details|facts|answers?)\b)\b", re.I)
 # Asking to be told about someone or something in the world.
 _ABOUT = re.compile(
     r"^(?:(?:please )?(?:tell|give|show|update) me (?:(?:something|anything|everything|more|a bit|a little) )?(?:about|on)\b|"
@@ -724,7 +767,7 @@ def weather_request(text: str) -> tuple[Optional[str], bool]:
 def breakdown(text: str, protocols: List[str], apps: Optional[List[str]] = None) -> Optional[List[Task]]:
     """Split a multi-part request without the model, if every part is clear."""
     apps = installed_apps() if apps is None else apps
-    if message_intent(text) or file_intent(text) or compose_request(text):
+    if send_intent(text) or message_intent(text) or file_intent(text) or compose_request(text):
         return None
     if operate_request(text, lambda name: match_app(name, apps)):
         return None

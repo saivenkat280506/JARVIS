@@ -144,8 +144,10 @@
   // Phrases Whisper tends to invent from breaths and background noise.
   const NOISE_TEXT = /^(you|thank you|thanks|thanks for watching|bye|uh+|um+|hm+|mm+|ah|oh|huh|mm+[- ]?hm+|mhm+|uh[- ]huh)?[\s.!?,]*$/i;
   // Anything short that agrees, however it opens: "um yes", "so, go ahead".
-  const AGREEMENT = /\b(yes|yeah|yep|sure|ok(?:ay)?|confirm(?:ed)?|proceed|approved?|go ahead|do it)\b/i;
-  const AFFIRMATIVE = /^(yes|yeah|yep|sure|ok|okay|confirm|confirmed|proceed|approve|approved|go ahead|do it)\b/i;
+  const AGREEMENT = /\b(yes|yeah|yep|sure|ok(?:ay)?|confirm(?:ed)?|proceed|approved?|go ahead|do it|send (?:it|that|this|the message))\b/i;
+  const AFFIRMATIVE = /^(yes|yeah|yep|sure|ok|okay|confirm|confirmed|proceed|approve|approved|go ahead|do it|send (?:it|that|this|the message))\b/i;
+  // For a message read back and waiting, a plain short answer on its own is enough.
+  const PLAIN_SEND = /^(?:yes(?:,? send it)?|send (?:it|that|the message)|go ahead|confirm)[\s.!]*$/i;
   const SLEEP = /^(stop listening|go to sleep|voice mode off|turn off voice mode)[\s.!]*$/i;
 
   // Single words that mean something on their own. Others are usually a stray
@@ -161,8 +163,10 @@
   /**
    * Decide what to do with a transcript.
    * Returns {type: "ignore" | "name" | "sleep" | "confirm-needs-name" | "command", text}.
+   * needsApproval is false, or the kind of approval waiting ("message" or another truthy value).
+   * readBackHeard is true only for words begun after a message's read-back finished playing.
    */
-  function interpret(heard, { requireName = false, expectingCommand = false, needsApproval = false, expectingAnswer = false } = {}) {
+  function interpret(heard, { requireName = false, expectingCommand = false, needsApproval = false, readBackHeard = false, expectingAnswer = false } = {}) {
     const text = (heard || "").trim();
     const named = afterWakeWord(text);
     if (named === "") return { type: "name", text: "" };
@@ -172,6 +176,9 @@
     // A lone unknown word is accepted only as the answer to a question.
     if (named === null && !expectingCommand && !expectingAnswer && isFragment(command)) return { type: "ignore", text };
     if (SLEEP.test(command)) return { type: "sleep", text: command };
+    // A message JARVIS has just read back may be sent with a plain "yes" or "send it",
+    // said as the whole reply. Every other approval still needs his name.
+    if (needsApproval === "message" && readBackHeard && named === null && PLAIN_SEND.test(command)) return { type: "command", text: command };
     // Background chatter must never approve a consequential action.
     if (needsApproval && named === null && (AFFIRMATIVE.test(command)
         || (words(command).length <= 6 && AGREEMENT.test(command)))) return { type: "confirm-needs-name", text: command };
@@ -231,7 +238,7 @@
         while ((found = match.exec(this.buffer))) {
           const end = found.index + found[0].length;
           const head = this.buffer.slice(0, end);
-          if (head.trim().length >= 8 && !/\b(?:Mr|Mrs|Ms|Dr|St|Prof|[A-Z])\.\s+$/.test(head)) { cut = end; break; }
+          if (head.trim().length >= 8 && !/\b(?:Mr|Mrs|Ms|Dr|St|Prof|Rs|vs|e\.g|i\.e|[A-Z])\.\s+$/.test(head)) { cut = end; break; }
         }
         // The very first clause may go out at a comma to cut the waiting time.
         if (cut < 0 && this.first && this.buffer.length > 70) {

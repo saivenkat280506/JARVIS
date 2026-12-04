@@ -133,3 +133,32 @@ test("interrupting words are separated from the request", () => {
   assert.equal(isResume("go on"), true);
   assert.equal(isResume("resume the music"), false);
 });
+
+test("a message read back may be sent with a plain yes, other approvals still need the name", () => {
+  // Sending words need the name for every other approval.
+  for (const said of ["send it", "Send the message.", "send that", "yes, send it"]) {
+    assert.equal(interpret(said, { needsApproval: true }).type, "confirm-needs-name", said);
+    assert.equal(interpret(said, { needsApproval: "action" }).type, "confirm-needs-name", said);
+  }
+  for (const said of ["yes", "Yes.", "send it", "Send the message.", "send that", "go ahead", "Confirm.", "yes send it"]) {
+    assert.equal(interpret(said, { needsApproval: "message", readBackHeard: true }).type, "command", said);
+    // While the read-back is still playing, only the name approves.
+    assert.equal(interpret(said, { needsApproval: "message" }).type, "confirm-needs-name", said);
+    assert.equal(interpret(`Jarvis, ${said}`, { needsApproval: "message" }).type, "command", said);
+  }
+  // Only a short answer said on its own: filler or extra words still need the name.
+  for (const said of ["um yes", "yes do it now", "So, go ahead.", "okay send it then", "ok", "sure", "yeah", "do it"]) {
+    assert.equal(interpret(said, { needsApproval: "message", readBackHeard: true }).type, "confirm-needs-name", said);
+  }
+  assert.equal(interpret("Jarvis, yes", { needsApproval: "message" }).type, "command");
+  assert.equal(interpret("Jarvis, send it", { needsApproval: "action" }).type, "command");
+  assert.equal(interpret("Jarvis, send it", { needsApproval: "action" }).text, "send it");
+  assert.equal(interpret("yes", { needsApproval: "message", requireName: true }).type, "ignore");
+});
+
+test("a sentence is not cut after a currency or example abbreviation", () => {
+  const said = [];
+  const chunker = new SentenceChunker((text) => said.push(text));
+  chunker.push("The ticket costs Rs. 450 today. ");
+  assert.deepEqual(said, ["The ticket costs Rs. 450 today."]);
+});

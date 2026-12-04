@@ -446,7 +446,10 @@ class SpeechToTextEngine:
                 audio,
                 **hint,
                 language="en",
-                beam_size=1,
+                # Measured on spoken commands: better with names and noise than
+                # greedy decoding. Timestamps are only needed past one 30 s window.
+                beam_size=3,
+                without_timestamps=len(audio) <= 30 * 16000,
                 vad_filter=True,
                 vad_parameters=dict(min_silence_duration_ms=500),
             )

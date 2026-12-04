@@ -141,7 +141,8 @@ must be allowed for JARVIS in macOS Privacy & Security settings.
   you the first time; the Screen Recording permission is used for the fallback).
   Safety limits: he never operates terminals, code editors, password managers,
   System Settings or AI assistants; never types into password fields or presses
-  Return for you; never presses Send in messaging apps; and asks for "Jarvis, confirm"
+  Return for you; never presses Send in messaging apps (the one exception is a
+  WhatsApp message he has read back to you and you have approved, below); and asks for "Jarvis, confirm"
   before anything that sends, deletes, buys, installs, shares or allows. He only
   types words you said, never text read off the screen.
 - **Computer mode (one step at a time):** opening a website or using the screen
@@ -156,11 +157,25 @@ must be allowed for JARVIS in macOS Privacy & Security settings.
   Outside a search box or the address bar, Return on a web page waits for "Jarvis,
   confirm", and on messaging sites it is left to you. See
   [where it can still fail](docs/FAILURE_POINTS.md).
-- **WhatsApp:** "Open WhatsApp and send Kartik hi". JARVIS writes the draft in
-  that chat; **you press Return to send**. Names are looked up in the Mac's Contacts
-  app (allow it when asked), or in `contacts.json` in the data directory:
-  `{"Kartik": "+91 98765 43210"}`. Without a number he copies the message and opens
-  WhatsApp for you to pick the chat.
+- **WhatsApp, sent only after you approve:** "Message Kartik saying I'm on my way",
+  "Tell Kartik on WhatsApp that I am coming", "Send your introduction to Kartik on
+  WhatsApp" (a fixed introduction, no model), or "Send Kartik a WhatsApp message
+  asking about the meeting" (the local model writes it). JARVIS finds the number,
+  opens that chat by number, empties the message box, types the message, then
+  **reads it back and asks "Shall I send this?"**. "Yes", "send it", "send the
+  message", "go ahead" or "confirm" sends it; "cancel" or "no" drops it and empties
+  the box. Anything else you say, or 90 seconds passing, drops it too. Before
+  pressing Return he checks again that WhatsApp shows the same chat and that the box
+  holds exactly the approved text, and refuses otherwise; afterwards he only says
+  "sent" if the same chat is still open and the box has emptied. By voice, a plain
+  "yes" or "send it" works for this one kind of approval, once the read-back has
+  finished playing (before that, say "Jarvis, send it"); every other approval still
+  needs "Jarvis, confirm". Sending needs a contact's exact full name or first name.
+  An unsent draft in that chat is replaced, and he says so. Names are
+  looked up in the Mac's Contacts app (allow it when asked), or in `contacts.json` in
+  the data directory: `{"Kartik": "+91 98765 43210"}`, and "message my project
+  partner" works once you have said "remember that Kartik is my project partner".
+  Requests the tool-using agent handles itself still only draft: you press Return.
 - **Vision:** "What's on my screen?" or "Look at me, what am I holding?" Needs the
   Screen Recording / Camera permission. Images stay on this Mac.
 - **Names heard wrongly?** Put them one per line in `vocabulary.txt` in the data
@@ -190,7 +205,16 @@ details, so check the source links for anything that matters.
   `.venv/bin/python scripts/eval_understanding.py --misses`. To check speech
   recognition with your own voice, run `.venv/bin/python scripts/voice_check.py`
   (recordings stay in the data directory).
-- "Remember that ..." / "What do you remember?" / "Forget ..." uses long-term memory.
+- "Remember that ..." / "What do you know about me?" / "What's my exam?" /
+  "Who is Kartik to me?" / "Forget my home city" uses long-term memory. A newer fact
+  on the same subject ("I moved to Pune") replaces the older one, each reply is given
+  only the facts it touches plus who you are, and passwords, one-time codes, card and
+  ID numbers are never stored. Forgetting deletes only when exactly one fact matches.
+- "Find my tax return in documents", "find and open my cover letter", "search for the
+  Notes app", "find Kartik in my contacts" (his number is only read out if you ask
+  for it), "look up the GitHub website", or any other topic, which is searched on the
+  web. In computer mode, "search ..." still searches the browser, except for files
+  and contacts.
 - "Open Spotify", "Set the volume to 30", "Remind me to stretch in 20 minutes"
   (reminders are announced aloud while the app is open).
 - "Run the workshop protocol". Add your own in `protocols.json` inside the data

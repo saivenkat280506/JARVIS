@@ -4,7 +4,7 @@
 Runs the real decision code with the local model. Nothing is executed: every
 handler is replaced by one that only records what was chosen.
 
-    .venv/bin/python scripts/eval_understanding.py [--set core|computer|all] [--misses]
+    .venv/bin/python scripts/eval_understanding.py [--set core|computer|fresh|unseen|search|all] [--misses]
 """
 from __future__ import annotations
 
@@ -23,7 +23,7 @@ os.environ.setdefault("DATABASE_PATH", tempfile.mkdtemp() + "/eval.db")
 from agent import brain, router  # noqa: E402
 from agent.ollama_client import OllamaClient  # noqa: E402
 from storage.conversation import ConversationStorage  # noqa: E402
-from tests.understanding_cases import COMPUTER, CORE, FRESH, UNSEEN  # noqa: E402
+from tests.understanding_cases import COMPUTER, CORE, FRESH, SEARCH, UNSEEN  # noqa: E402
 
 APPS = ["Calculator", "Notes", "Spotify", "Google Chrome", "Visual Studio Code", "Safari", "WhatsApp"]
 
@@ -53,13 +53,13 @@ def recording_brain(client, store, chosen):
 
 async def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--set", choices=("core", "computer", "fresh", "unseen", "all"), default="all")
+    parser.add_argument("--set", choices=("core", "computer", "fresh", "unseen", "search", "all"), default="all")
     parser.add_argument("--misses", action="store_true")
     args = parser.parse_args()
     router.installed_apps = lambda: APPS
     client = OllamaClient()
     store = ConversationStorage(Path(tempfile.mkdtemp(), "c.db"))
-    sets = {"core": CORE, "computer": COMPUTER, "fresh": FRESH, "unseen": UNSEEN}
+    sets = {"core": CORE, "computer": COMPUTER, "fresh": FRESH, "unseen": UNSEEN, "search": SEARCH}
     for name, cases in sets.items():
         if args.set not in (name, "all"):
             continue

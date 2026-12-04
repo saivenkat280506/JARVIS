@@ -6,7 +6,7 @@ A request is only claimed here when it clearly concerns the user's own files;
 from __future__ import annotations
 
 import re
-from typing import Any, Dict, Optional
+from typing import Any, Callable, Dict, Optional
 
 Call = Dict[str, Any]
 
@@ -205,12 +205,27 @@ def _follow_up(t: str, after_listing: bool) -> Optional[Call]:
     return None
 
 
-def file_intent(text: str, after_listing: bool = False) -> Optional[Call]:
+def file_intent(text: str, after_listing: bool = False,
+                match_app: Optional[Callable[[str], Optional[str]]] = None) -> Optional[Call]:
     """The file action a request clearly asks for, or None."""
     original = " ".join(text.split()).rstrip(".!? ")
     t = original.lower()
     if follow := _follow_up(t, after_listing):
         return follow
+    # "Find and open my resume", "locate the budget sheet and open it": the newest match is opened.
+    both = (re.fullmatch(r"(?:find|search for|look for|locate|get) and open (?:up )?(?P<name>.+)", t)
+            or re.fullmatch(r"(?:find|search for|look for|locate) (?P<name>.+?) and open (?:it|that|that one)(?: up)?", t))
+    if both and match_app:
+        from agent.search_intents import exact_app  # imported here: that module imports this one
+
+        spoken = re.sub(r"^the | (?:app|application)$", "", both.group("name").strip())
+        if app := exact_app(spoken, match_app):
+            return _call("open_application", name=app)
+    if both and not re.search(r"\b(?:app|application|website|site|contact)$", both.group("name")):
+        name = re.sub(r"^(?:my|the|a|an) |\s*\b(?:file|document|pdf)$", "", both.group("name").strip()).strip()
+        name, folder = _take_folder(name)
+        if name:
+            return _call("open_file", query=_original(original, name), folder=folder)
     if compose_request(original):
         return None
     if created := _creation(t, original):

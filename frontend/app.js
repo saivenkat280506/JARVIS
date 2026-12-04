@@ -47,6 +47,9 @@ document.addEventListener("DOMContentLoaded", () => {
   let currentState = "standby";
   let isProcessing = false;
   let approvalPending = false;
+  let approvalKind = "";     // "message" for a WhatsApp message read back and waiting
+  let approvalAt = 0;        // when it began waiting
+  let readBackCut = false;   // its read-back was cut off, so approving needs the name
   let speakerEnabled = true;
   let latestMeasuredLatency = null;
   let lastDiagnostics = null;
@@ -184,6 +187,7 @@ document.addEventListener("DOMContentLoaded", () => {
   const player = new SpeechPlayer(BRIDGE_URL);
   player.onerror = (err) => {
     console.error("Speech output failed:", err);
+    if (approvalPending) readBackCut = true;
     window.JarvisHud?.log(`VOICE OUTPUT · ${err.message}`, false);
   };
 
@@ -196,8 +200,14 @@ document.addEventListener("DOMContentLoaded", () => {
     return player.drained();
   }
 
+  /** Stop speaking. A read-back cut short has not been heard. */
+  function cutSpeech() {
+    if (approvalPending && (player.active || isProcessing)) readBackCut = true;
+    return player.stop();
+  }
+
   function stopSpeech() {
-    player.stop();
+    cutSpeech();
   }
 
   // One place decides what the reactor shows while JARVIS is busy.
@@ -573,12 +583,13 @@ document.addEventListener("DOMContentLoaded", () => {
   let heardBeforeCut = null;
 
   function halt() {
+    const progress = cutSpeech();
     if (currentTurn) {
       currentTurn.cancel();
       currentTurn = null;
       isProcessing = false;
     }
-    return player.stop();
+    return progress;
   }
 
   /** The user wants JARVIS to stop and listen. */
@@ -659,6 +670,7 @@ document.addEventListener("DOMContentLoaded", () => {
     sendBtn.disabled = true;
     isProcessing = true;
     approvalPending = false;
+    approvalKind = "";
     setState("thinking");
     emit("jarvis:turn", { query });
 
@@ -731,6 +743,9 @@ document.addEventListener("DOMContentLoaded", () => {
         reply.sources = reply.sources.concat(event.items);
       } else if (event.type === "approval") {
         approvalPending = true;
+        approvalKind = event.kind || "action";
+        approvalAt = Date.now();
+        readBackCut = false;
         waiting.length = 0;      // nothing queued may answer a question it has not heard
       } else if (event.type === "corrected") {
         window.JarvisHud?.log(event.text.toUpperCase());
@@ -807,7 +822,10 @@ document.addEventListener("DOMContentLoaded", () => {
     speechEndedAt: () => player.endedAt,
     outputLevel: () => player.level(),
     state: () => currentState,
-    needsApproval: () => approvalPending,
+    // False, or the kind of approval waiting ("message" or "action").
+    needsApproval: () => (approvalPending ? approvalKind || "action" : false),
+    // True once the read-back of a waiting message has been played to its end.
+    readBackHeard: () => approvalPending && !readBackCut && !player.active && player.endedAt >= approvalAt,
     // True shortly after JARVIS asked something, when a one-word reply makes sense.
     awaitingAnswer() {
       const last = chatHistory[chatHistory.length - 1];

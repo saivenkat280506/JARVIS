@@ -4,7 +4,9 @@ The Swift helper in hands/ does the physical work and tools/overlay.py shows it 
 screen. This module decides what is allowed:
 - terminals, code editors, password managers, system settings, permission
   prompts and AI assistants are never touched;
-- sending in messaging apps is always left to the user;
+- sending in messaging apps is left to the user, with one narrow exception:
+  send_whatsapp_draft(), used only after the user has heard the message read
+  back and said yes (see agent/sending.py);
 - anything that sends, deletes, buys, installs or grants waits for a spoken
   confirmation;
 - nothing is typed into password fields, and typing never presses Return.
@@ -556,3 +558,205 @@ def read_display(app: str) -> str:
     numbers = [i["label"] for i in items if i.get("role") == "AXStaticText"
                and re.fullmatch(r"[\u200e\u200f\u2212-]?[\d,.\u200e\u200f ]+(?:e-?\d+)?", i.get("label", ""))]
     return numbers[-1].replace("\u200e", "").replace("\u200f", "").strip() if numbers else ""
+
+
+# --- The one way a message is ever sent -------------------------------------
+#
+# Only agent/sending.py calls these, and only after the user has heard the message
+# and agreed. Everything is checked again at the moment of sending, and anything
+# unexpected stops it: the wrong chat, a changed draft, a password field, another
+# app in front. What the message box holds is never logged.
+
+WHATSAPP = "WhatsApp"
+_TEXT_BOXES = ("AXTextArea", "AXTextField", "AXComboBox")
+_INVISIBLE = dict.fromkeys(map(ord, "\u200e\u200f\u200b\u200c\u200d\u2060\ufeff"
+                              "\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069"))
+# A header line that is a phone number and nothing else.
+_PHONE_LINE = re.compile(r"\+?[\d\s().-]+")
+UNCONFIRMED = "I pressed Return but cannot confirm it sent; check WhatsApp before asking again."
+# What JARVIS last typed into each chat, so that only someone else's draft is reported as replaced.
+_typed: Dict[str, str] = {}
+# What macOS may turn typed punctuation into.
+_LOOSE = str.maketrans({"\u2018": "'", "\u2019": "'", "\u201c": '"', "\u201d": '"', "\u2013": "-",
+                        "\u2014": "-", "\u00a0": " "})
+
+
+def _fold(text: str) -> str:
+    return " ".join((text or "").translate(_INVISIBLE).replace("\u00a0", " ").casefold().split())
+
+
+def _open_url(url: str) -> None:
+    subprocess.run(["/usr/bin/open", url], capture_output=True, timeout=15, check=False)
+
+
+def _read_chat(window: Dict[str, Any]) -> Dict[str, Any]:
+    """The focused box and the texts naming the open chat. The helper refuses other apps."""
+    return _helper("chat", pid=window["pid"])
+
+
+def _in_chat_pane(chat: Dict[str, Any]) -> bool:
+    """Whether the focus is placed where the message box is: not a search field, and not
+    in the left column. Unknown positions count as no."""
+    box, window = chat.get("focused") or {}, chat.get("window") or {}
+    if box.get("search") or any(_fold(str(box.get(k) or "")).startswith("search") for k in ("placeholder", "label")):
+        return False
+    try:
+        return box["x"] + box["w"] / 2 >= window["x"] + window["width"] * 0.42 and "y" in box
+    except (KeyError, TypeError):
+        return False
+
+
+def chat_header(chat: Dict[str, Any]) -> List[str]:
+    """Texts that could name the open chat: the window title, and the top row of the chat pane.
+
+    The pane is what lies above the message box and not to its left (the chat list
+    is on the left). Exactly where WhatsApp puts the name is not assumed.
+    """
+    texts = chat.get("texts") or []
+    names = [t.get("text", "") for t in texts if t.get("title")]
+    box = chat.get("focused") or {}
+    if not _in_chat_pane(chat):
+        return names
+    pane = [t for t in texts if not t.get("title") and t.get("x", -1) >= box["x"] - 40 and t.get("y", 1e9) < box["y"]]
+    if pane:
+        top = min(t["y"] for t in pane)
+        names += [t.get("text", "") for t in pane if t["y"] <= top + 60]
+    return names
+
+
+def chat_is_with(chat: Dict[str, Any], contact: str, number: str) -> bool:
+    """Whether the open chat is the contact's: a header line that is their full name, or
+    that is wholly a phone number ending in the same ten digits. Nothing looser."""
+    if not _in_chat_pane(chat):
+        return False
+    wanted = _fold(contact)
+    digits = re.sub(r"\D", "", number or "")
+    for shown in chat_header(chat):
+        line = _fold(shown)
+        if wanted and wanted != _fold(WHATSAPP) and line == wanted:
+            return True
+        if _PHONE_LINE.fullmatch(line):
+            found = re.sub(r"\D", "", line)
+            if 10 <= len(found) <= 15 and len(digits) >= 10 and found[-10:] == digits[-10:]:
+                return True
+    return False
+
+
+def draft_in(chat: Dict[str, Any]) -> Optional[str]:
+    """The text in the focused message box, or None if the focus is not a plain text box."""
+    box = chat.get("focused") or {}
+    if box.get("secure") or box.get("role") not in _TEXT_BOXES or not _in_chat_pane(chat):
+        return None
+    value = str(box.get("value") or "").translate(_INVISIBLE).strip()
+    hint = str(box.get("placeholder") or "").translate(_INVISIBLE).strip()
+    return "" if hint and value == hint else value
+
+
+def _clear_draft(window: Dict[str, Any]) -> None:
+    _act("key", keys="cmd+a", pid=window["pid"])
+    _act("key", keys="delete", pid=window["pid"])
+
+
+def _wait_for_chat(window: Dict[str, Any], contact: str, number: str) -> Dict[str, Any]:
+    for _ in range(12):
+        _check_still_wanted()
+        chat = _read_chat(window)
+        if chat_is_with(chat, contact, number):
+            return chat
+        time.sleep(0.5)
+    raise HandsError(f"WhatsApp did not show the chat with {contact}, so I stopped. Nothing was sent.", "wrong_chat")
+
+
+@_guarded
+def prepare_whatsapp_draft(contact: str, number: str, text: str) -> Dict[str, Any]:
+    """Open the contact's chat by number, empty the message box and type the text.
+
+    Returns the text as it now stands in the box, which is what the user approves.
+    Nothing is sent.
+    """
+    if not re.fullmatch(r"\d{8,15}", number or ""):
+        return {"success": False, "error": "I do not have a number WhatsApp can use."}
+    if not text or text != " ".join(text.split()) or len(text) > 500 or not text.isprintable():
+        return {"success": False, "error": "That message cannot be typed safely."}
+    _require_permission()
+    _check_still_wanted()
+    _open_url(f"whatsapp://send?phone={number}")
+    window = target(WHATSAPP)
+    chat = _wait_for_chat(window, contact, number)
+    if draft_in(chat) is None:
+        raise HandsError("I could not find the message box in WhatsApp, so I stopped. Nothing was sent.", "no_box")
+    old = draft_in(chat)
+    replaced = bool(old) and old not in (text, _typed.get(number))
+    # Said with any later failure, so a lost draft is never silent.
+    lost = " I had already removed an unsent draft that was there." if replaced else ""
+    if old:
+        _clear_draft(window)
+        if draft_in(_read_chat(window)) != "":
+            raise HandsError("I could not empty the message box, so I stopped. Nothing was sent.", "not_empty")
+    try:
+        overlay.typing(text)
+        _act("type", text=text, pid=window["pid"])
+        typed = None
+        for _ in range(6):
+            time.sleep(0.25)
+            chat = _read_chat(window)
+            typed = draft_in(chat)
+            if typed is not None and typed.translate(_LOOSE) == text.translate(_LOOSE):
+                break
+        else:
+            raise HandsError("The message box does not hold exactly what I typed, so I stopped. Nothing was sent.",
+                             "mismatch")
+        if not chat_is_with(chat, contact, number):
+            raise HandsError(f"The chat changed away from {contact}, so I stopped. Nothing was sent.", "wrong_chat")
+    except HandsError as exc:
+        raise HandsError(f"{exc}{lost}", exc.code) from exc
+    _typed[number] = typed
+    return {"success": True, "draft": typed, "app": window["app"], **({"replaced_draft": True} if replaced else {})}
+
+
+@_guarded
+def send_whatsapp_draft(contact: str, number: str, text: str) -> Dict[str, Any]:
+    """Press Return in WhatsApp, only if the chat and the draft are exactly what was approved."""
+    if not text:
+        return {"success": False, "error": "There is no approved message."}
+    _require_permission()
+    window = target(WHATSAPP)
+    chat = _read_chat(window)
+    if not chat_is_with(chat, contact, number):
+        return {"success": False, "code": "wrong_chat",
+                "error": f"The chat open in WhatsApp is no longer {contact}'s, so I did not send it."}
+    draft = draft_in(chat)
+    if draft is None:
+        return {"success": False, "code": "no_box",
+                "error": "The message box in WhatsApp is no longer selected, so I did not send it."}
+    if draft != text:
+        return {"success": False, "code": "mismatch",
+                "error": "The message box no longer holds exactly the message you approved, so I did not send it."}
+    if _helper("windows").get("front_pid") != window["pid"]:
+        return {"success": False, "code": "not_front", "error": "WhatsApp is not in front, so I did not send it."}
+    overlay.keys("return")
+    _check_still_wanted()
+    # From here Return may have been pressed, so every failure says the same careful thing.
+    try:
+        _helper("key", keys="return", pid=window["pid"])     # the helper checks WhatsApp is still in front
+        for _ in range(8):
+            time.sleep(0.25)
+            chat = _read_chat(window)
+            if chat_is_with(chat, contact, number) and draft_in(chat) == "":
+                _typed.pop(number, None)
+                return {"success": True, "sent": True, "message": f"Sent to {contact}."}
+    except Exception as exc:
+        logger.warning("Could not confirm a send: %s", type(exc).__name__)
+    return {"success": False, "code": "unconfirmed", "error": UNCONFIRMED}
+
+
+@_guarded
+def clear_whatsapp_draft(contact: str, number: str, text: str) -> Dict[str, Any]:
+    """Empty the box after a cancel, but only if it still holds the message JARVIS typed."""
+    _require_permission()
+    window = target(WHATSAPP)
+    chat = _read_chat(window)
+    if not text or not chat_is_with(chat, contact, number) or draft_in(chat) != text:
+        return {"success": False, "error": "I left the message box as it is."}
+    _clear_draft(window)
+    return {"success": True, "message": "I have cleared the message box."}

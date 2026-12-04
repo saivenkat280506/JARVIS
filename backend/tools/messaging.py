@@ -1,7 +1,8 @@
-"""WhatsApp drafts. JARVIS prepares the message; only you can press send.
+"""WhatsApp contacts and drafts.
 
-Nothing here presses Return or clicks Send, so a mis-heard name or message can
-never reach anyone without being checked first.
+Nothing here presses Return or clicks Send. Sending happens only through the
+spoken approval flow (agent/sending.py and hands.send_whatsapp_draft), which
+reads the message back and waits for a yes.
 """
 from __future__ import annotations
 
@@ -10,7 +11,7 @@ import json
 import logging
 import re
 import subprocess
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import quote
 
 from agent.web import news_region
@@ -25,7 +26,7 @@ _COUNTRY_CODES = {"IN": "91", "US": "1", "CA": "1", "GB": "44", "AU": "61", "AE"
 _FIND_CONTACTS = """
 function run(argv) {
   const people = Application('Contacts').people.whose({name: {_contains: argv[0]}})();
-  return JSON.stringify(people.slice(0, 8).map(p => ({
+  return JSON.stringify(people.slice(0, 50).map(p => ({
     name: p.name(), phones: p.phones().map(n => ({label: n.label() || '', value: n.value()}))
   })));
 }
@@ -120,13 +121,8 @@ def _copy(text: str) -> bool:
     return res.returncode == 0
 
 
-def whatsapp_message(contact: str, message: str) -> Dict[str, Any]:
-    """Open WhatsApp with a message written out, ready for the user to send."""
-    name, text = " ".join(contact.split()), message.strip()
-    if not _CONTACT.match(name):
-        return {"success": False, "error": "I did not catch a contact name."}
-    if not text:
-        return {"success": False, "error": "What should the message say?"}
+def find_people(name: str) -> Tuple[List[Dict[str, Any]], bool]:
+    """Contacts this name could mean, and whether the Contacts app could not be asked."""
     people = _saved_contacts(name)
     lookup_failed = False
     if not people:
@@ -137,7 +133,106 @@ def whatsapp_message(contact: str, message: str) -> Dict[str, Any]:
         exact = any(p["name"].lower().split()[:1] == [name.lower().split()[0]] for p in people)
         if not exact:
             people = _similar_saved_contacts(name) or people
-    matches = choose_contact(name, people)
+    return choose_contact(name, people), lookup_failed
+
+
+def _shown(name: str) -> str:
+    return name.title() if name.islower() else name
+
+
+def _best_phone(person: Dict[str, Any]) -> str:
+    phones = sorted(person["phones"], key=lambda p: not re.search(r"mobile|iphone|whatsapp", p["label"], re.I))
+    return phones[0]["value"]
+
+
+def _strict(name: str, people: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Only people whose full name, or else first name, is exactly what was said."""
+    wanted = name.lower()
+    for rule in (lambda n: n == wanted, lambda n: n.split()[:1] == [wanted]):
+        if found := [p for p in people if rule(" ".join(p["name"].lower().split()))]:
+            return found
+    return []
+
+
+def _sendable(name: str) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], bool]:
+    """Whom a message may go to, who else was merely close, and whether Contacts could not be asked.
+
+    Sending never accepts part of a name or a similar-looking one.
+    """
+    book = saved_contacts()
+    saved = _entries(list(book), book)
+    if found := _strict(name, saved):
+        return found, [], False
+    address = _address_book(name)
+    if found := _strict(name, address or []):
+        return found, [], False
+    # The one allowance: the usual other spelling of a saved first name.
+    if len(name.split()) == 1:
+        if found := [p for p in saved if _spelling(p["name"].split()[0]) == _spelling(name)]:
+            return found, [], False
+    close = _saved_contacts(name) + (address or []) + _similar_saved_contacts(name)
+    return [], close, address is None
+
+
+def resolve_contact(contact: str) -> Dict[str, Any]:
+    """Exactly one person with a usable WhatsApp number, or a reason why not. Used for sending."""
+    name = " ".join(contact.split())
+    if not _CONTACT.match(name):
+        return {"success": False, "error": "I did not catch a contact name."}
+    found, close, lookup_failed = _sendable(name)
+    reachable = [p for p in found if p.get("phones")]
+    # One name on two cards is one person only if both lead to the same number.
+    people = list({(p["name"].lower(), international_number(_best_phone(p))): p for p in reachable}.values())
+    if len(people) > 1:
+        names = ", ".join(p["name"] for p in people[:4])
+        return {"success": False, "error": f"I found several people: {names}. Please say the full name."}
+    if not people:
+        if found:
+            return {"success": False,
+                    "error": f"I found {_shown(found[0]['name'])}, but not a number WhatsApp can use."}
+        if close:
+            names = " or ".join(list(dict.fromkeys(_shown(p["name"]) for p in close))[:3])
+            return {"success": False, "error": f"Did you mean {names}? Say the full name."}
+        return {"success": False, "error": "I am not allowed to read your contacts yet." if lookup_failed
+                else f"I found no contact called {name}."}
+    number = international_number(_best_phone(people[0]))
+    if not number:
+        return {"success": False, "error": f"I found {_shown(people[0]['name'])}, but not a number WhatsApp can use."}
+    return {"success": True, "name": _shown(people[0]["name"]), "number": number}
+
+
+def find_contact(name: str, number: bool = False) -> Dict[str, Any]:
+    """Say whether someone is in the contacts. The number is read out only when asked for."""
+    name = " ".join(name.split())
+    if not _CONTACT.match(name):
+        return {"success": False, "error": "I did not catch a name."}
+    matches, lookup_failed = find_people(name)
+    if not matches:
+        return {"success": False, "unknown": not lookup_failed,
+                "error": "I am not allowed to read your contacts yet." if lookup_failed
+                else f"I found no contact called {name}."}
+    if len(matches) > 1:
+        names = ", ".join(_shown(p["name"]) for p in matches[:4])
+        return {"success": True, "count": len(matches),
+                "message": f"I found {len(matches)} contacts: {names}. Say the full name for more."}
+    person = matches[0]
+    shown = _shown(person["name"])
+    if number:
+        return {"success": True, "count": 1, "message": f"{shown}'s number is {_best_phone(person)}."}
+    count = len(person["phones"])
+    return {"success": True, "count": 1,
+            "message": f"I found {shown} in your contacts, with {count} {'number' if count == 1 else 'numbers'}. "
+                       "Ask me for the number, or to message them."}
+
+
+def whatsapp_message(contact: str, message: str) -> Dict[str, Any]:
+    """Open WhatsApp with a message written out, ready for the user to send."""
+    name, text = " ".join(contact.split()), message.strip()
+    if not _CONTACT.match(name):
+        return {"success": False, "error": "I did not catch a contact name."}
+    if not text:
+        return {"success": False, "error": "What should the message say?"}
+    matches, lookup_failed = find_people(name)
     if len(matches) > 1:
         names = ", ".join(p["name"] for p in matches[:4])
         return {"success": False, "error": f"I found several people: {names}. Please say the full name."}
