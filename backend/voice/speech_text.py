@@ -173,3 +173,119 @@ def spoken_forms(text: str) -> str:
     text = re.sub(r"\s?(?:→|->|=>)\s?", " to ", text)
     text = re.sub(r"\s+([,.!?;])(?=\s|$)", r"\1", text)
     return re.sub(r"\s+", " ", text).strip()
+
+
+# --- numbers in words -------------------------------------------------------------
+# The voice stumbles over digits, so every number is written out as it is said.
+
+_ONES = ("zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen "
+         "sixteen seventeen eighteen nineteen").split()
+_TENS = "twenty thirty forty fifty sixty seventy eighty ninety".split()
+_ORDINAL_WORDS = {"one": "first", "two": "second", "three": "third", "five": "fifth", "eight": "eighth",
+                  "nine": "ninth", "twelve": "twelfth"}
+
+
+def _below_thousand(n: int) -> str:
+    if n < 20:
+        return _ONES[n]
+    if n < 100:
+        return _TENS[n // 10 - 2] + (f" {_ONES[n % 10]}" if n % 10 else "")
+    rest = n % 100
+    return f"{_ONES[n // 100]} hundred" + (f" and {_below_thousand(rest)}" if rest else "")
+
+
+def number_words(n: int, indian: bool = False) -> str:
+    if n < 1000:
+        return _below_thousand(n)
+    scales = (((10**7, "crore"), (10**5, "lakh"), (1000, "thousand")) if indian else
+              ((10**12, "trillion"), (10**9, "billion"), (10**6, "million"), (1000, "thousand")))
+    parts = []
+    for size, name in scales:
+        if n >= size:
+            parts.append(f"{number_words(n // size, indian)} {name}")
+            n %= size
+    if n:
+        parts.append(("and " if n < 100 else "") + _below_thousand(n))
+    return " ".join(parts)
+
+
+def _digit_by_digit(digits: str) -> str:
+    return " ".join(_ONES[int(d)] for d in digits)
+
+
+def _year(n: int) -> str:
+    high, low = divmod(n, 100)
+    if 2000 <= n < 2010:
+        return number_words(n)
+    if not low:
+        return f"{_below_thousand(high)} hundred"
+    return f"{_below_thousand(high)} {'oh ' if low < 10 else ''}{_below_thousand(low)}"
+
+
+def _cardinal(text: str) -> str:
+    """"1,50,000", "3.14", "4410" or "007" as words."""
+    whole, _, fraction = text.partition(".")
+    indian = bool(re.fullmatch(r"\d{1,2}(?:,\d{2})+,\d{3}", whole))
+    digits = whole.replace(",", "")
+    if len(digits) > 15 or (len(digits) > 1 and digits.startswith("0")):
+        said = _digit_by_digit(digits)
+    else:
+        said = number_words(int(digits), indian)
+    return said + (f" point {_digit_by_digit(fraction)}" if fraction else "")
+
+
+def _decade(match: re.Match) -> str:
+    words = _year(int(match.group(1)))
+    return words[:-1] + "ies" if words.endswith("y") else words + "s"
+
+
+def _ordinal_words(match: re.Match) -> str:
+    return _ordinal_of(int(match.group(1).replace(",", "")))
+
+
+def _ordinal_of(n: int) -> str:
+    words = number_words(n).split()
+    last = words[-1]
+    words[-1] = _ORDINAL_WORDS.get(last) or (last[:-1] + "ieth" if last.endswith("y") else last + "th")
+    return " ".join(words)
+
+
+_NUMBER = r"\d+(?:,\d+)*(?:\.\d+)?"
+_YEAR = re.compile(r"(?<![\w.,$])((?:1[89]|20)\d\d)(?![\w]|[.,]\d)")
+_YEAR_CUE = re.compile(r"(?:\b(?:in|since|year|born|during|until|by|from|of|and|to)|"
+                       r"\b(?:January|February|March|April|May|June|July|August|September|October|November|December),?)\s$",
+                       re.I)
+_COUNTED = re.compile(r"\s+(?:people|users|items|files|points|rupees|dollars|pounds|euros|words|times|metres|"
+                      r"kilometres|kilograms|percent|bytes|gigabytes|megabytes)\b", re.I)
+
+
+def say_numbers(text: str) -> str:
+    """Every number left in the text, written as it would be read aloud."""
+    text = re.sub(r"\b24/7\b", "24 7", text)
+    text = re.sub(r"(?<![\d:])(\d+):(\d+)(?![\d:])", r"\1 to \2", text)
+    text = re.sub(r"(?<=\d):(?=\d)", " ", text)
+    text = re.sub(r"\b((?:1[89]|20)\d0)s\b", _decade, text)
+    text = re.sub(r"\b(\d{1,2}) (?=(?:January|February|March|April|May|June|July|August|September|October|November|December)\b)",
+                  lambda m: _ordinal_of(int(m.group(1))) + " ", text)
+    text = re.sub(r"(\d\.\d+)s\b", r"\1 seconds", text)
+    # "MP4" and "4K": the letters and the number are said separately.
+    text = re.sub(r"(?<=[A-Za-z])(?=\d)|(?<=\d)(?!(?:st|nd|rd|th)\b)(?=[A-Za-z])", " ", text)
+    text = re.sub(r"(?<=\d)\s?[×]\s?(?=\d)|(?<=\d) x (?=\d)|(?<=\d)\s?\*\s?(?=\d)", " times ", text)
+    text = re.sub(r"(?<=\d)\s?÷\s?(?=\d)", " divided by ", text)
+    text = re.sub(r"(?<=\d)\s?\+\s?(?=\d)", " plus ", text)
+    text = re.sub(r"(?<=\d)\s?=\s?(?=-?\d)", " equals ", text)
+    text = re.sub(r"(?<![\w/.])1/2(?![\w/])", "one half", text)
+    text = re.sub(r"(?<![\w/.])1/4(?![\w/])", "one quarter", text)
+    text = re.sub(r"(?<![\w/.])3/4(?![\w/])", "three quarters", text)
+    text = re.sub(rf"(?<![\w/])({_NUMBER})/(5|10|100)(?![\w/])", r"\1 out of \2", text)
+    text = re.sub(r"(?<![\w.])(\d+)\s?[–-]\s?(?=\d+(?![\w-]))", r"\1 to ", text)
+    text = re.sub(r"(?<![\w.)])[-−](?=\d)", "minus ", text)
+    text = re.sub(r"(?<![\w.])(\d+)\s?GB?\b(?=\s+free)", r"\1 gigabytes", text)
+    text = re.sub(r"(?<![\w.])(\d+(?:,\d+)*)(?:st|nd|rd|th)\b", _ordinal_words, text)
+    # Versions and addresses: 3.14.0 is read part by part.
+    text = re.sub(r"(?<![\w.])\d+(?:\.\d+){2,}(?![\w]|\.\d)",
+                  lambda m: " point ".join(_cardinal(part) for part in m.group(0).split(".")), text)
+    text = _YEAR.sub(lambda m: _year(int(m.group(1)))
+                     if _YEAR_CUE.search(m.string[:m.start()]) and not _COUNTED.match(m.string, m.end())
+                     else m.group(1), text)
+    return re.sub(_NUMBER, lambda m: _cardinal(m.group(0)), text)

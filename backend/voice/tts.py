@@ -22,7 +22,7 @@ import soundfile as sf
 import torch
 
 from config.settings import settings
-from voice.speech_text import spoken_forms, strip_markup
+from voice.speech_text import spoken_forms, strip_markup, say_numbers
 
 logger = logging.getLogger(__name__)
 
@@ -98,6 +98,11 @@ def sanitize_text_for_speech(raw_text: str) -> str:
 
 
 
+def voice_text(raw_text: str) -> str:
+    """What the voice is actually given: prepared text with its numbers in words."""
+    return say_numbers(prepare_for_speech(raw_text))
+
+
 def prepare_for_speech(raw_text: str) -> str:
     """The exact words handed to the voice. Safe to apply twice."""
     return spoken_forms(sanitize_text_for_speech(strip_markup(raw_text or "")))
@@ -164,7 +169,7 @@ class TextToSpeechEngine:
         Returns:
             tuple[np.ndarray, int, float]: (audio_samples, sample_rate, latency_sec)
         """
-        clean_text = prepare_for_speech(text)
+        clean_text = voice_text(text)
         if not clean_text:
             return np.zeros(0, dtype=np.float32), self.sample_rate, 0.0
 
@@ -192,7 +197,7 @@ class TextToSpeechEngine:
 
     def stream_pcm(self, text: str, stop: threading.Event) -> Iterator[bytes]:
         """Yield 16-bit mono audio as it is generated; set stop to cancel."""
-        clean_text = prepare_for_speech(text)
+        clean_text = voice_text(text)
         if not clean_text:
             return
         with self._lock:
@@ -213,7 +218,7 @@ class TextToSpeechEngine:
         Returns:
             TTSResult: Details on synthesis latency, audio duration, and playback status.
         """
-        clean_text = prepare_for_speech(text)
+        clean_text = voice_text(text)
         if not clean_text:
             return TTSResult(
                 text=text,
