@@ -6,7 +6,7 @@ import pytest
 import torch
 
 from voice.stt import SpeechToTextEngine
-from voice.tts import TextToSpeechEngine, prepare_for_speech
+from voice.tts import TextToSpeechEngine, prepare_for_speech, voice_text
 
 CASES = [
     ("**Done** ✅ Sent it 🎉", "Done Sent it"),
@@ -58,7 +58,7 @@ def test_synthesis_receives_spoken_text():
     engine._model.generate_audio.return_value = torch.zeros(10)
     engine._voice_state = {}
     engine.synthesize("Battery 45% 🔋")
-    assert engine._model.generate_audio.call_args.args[1] == "Battery 45 percent"
+    assert engine._model.generate_audio.call_args.args[1] == "Battery forty five percent"
 
 
 @pytest.mark.parametrize("seconds,untimed", [(2, True), (40, False)])
@@ -82,3 +82,30 @@ def test_contacts_survive_the_vocabulary_cap(monkeypatch, tmp_path):
     monkeypatch.setattr(bridge, "saved_contacts", lambda: {"aaravi": "+91 90000 00000"})
     prompt = bridge._speech_vocabulary()
     assert prompt.index("Factax") < prompt.index("Aaravi")
+
+
+@pytest.mark.parametrize("raw,said", [
+    ("An MP4 in 4K", "An MP four in four K"),
+    ("Music of the 1990s", "Music of the nineteen nineties"),
+    ("It took 1.5s", "It took one point five seconds"),
+    ("Open 24/7", "Open twenty four seven"),
+    ("Due 4 December", "Due fourth December"),
+    ("The ratio is 16:9.", "The ratio is sixteen to nine."),
+    ("That makes 4410.", "That makes four thousand four hundred and ten."),
+    ("He was born in 1947.", "He was born in nineteen forty seven."),
+    ("There were 1500 users.", "There were one thousand five hundred users."),
+    ("36 x 25 = 900", "thirty six times twenty five equals nine hundred"),
+    ("It is 3.14.", "It is three point one four."),
+    ("Version 3.14.0", "Version three point fourteen point zero"),
+    ("The 21st century", "The twenty first century"),
+    ("Pages 10-20", "Pages ten to twenty"),
+    ("Rated 4.5/5", "Rated four point five out of five"),
+    ("It is 6:05 PM", "It is six oh five PM"),
+    ("About 8,100,000 people", "About eight million one hundred thousand people"),
+    ("Population 1,50,000", "Population one lakh fifty thousand"),
+    ("Temperature -5", "Temperature minus five"),
+    ("Call 9876543210", "Call nine eight seven six five, four three two one zero"),
+])
+def test_numbers_are_given_to_the_voice_in_words(raw, said):
+    assert voice_text(raw) == said
+    assert voice_text(said) == said

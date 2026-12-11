@@ -523,3 +523,52 @@ def test_an_interrupted_send_is_still_recorded(flow):
 
     asyncio.run(run())
     assert agent.conversations.get_bounded_history(conversation_id="w")[-1]["content"] == "Sent to Asha Rao."
+
+
+# --- said without naming the app, or completed from the turn before ---------------
+
+def test_an_introduction_is_understood_without_naming_the_app():
+    said = router.clean_request("You can just send your introduction to Asha.")
+    assert router.send_intent(said) == {"tool": "whatsapp_intro", "args": {"contact": "Asha"}}
+
+
+@pytest.mark.parametrize("said", ["Then him on WhatsApp.", "send it to her on whatsapp", "I already said you earlier.",
+                                  "I already told you", "send your introduction to him"])
+def test_a_follow_up_reuses_who_and_what(said):
+    before = ["You can just send your introduction to Asha.", "In here, we're not so."]
+    assert router.message_follow_up(router.clean_request(said), before) == {
+        "tool": "whatsapp_intro", "args": {"contact": "Asha"}}
+
+
+@pytest.mark.parametrize("said,before", [
+    ("Then him on WhatsApp.", ["what is the time"]),
+    ("tell me about him", ["send your introduction to Asha"]),
+    ("who is she and what did they do", ["send your introduction to Asha"]),
+    ("what time is it", ["send your introduction to Asha"]),
+])
+def test_other_talk_is_not_turned_into_a_message(said, before):
+    assert router.message_follow_up(said, before) is None
+
+
+@pytest.mark.parametrize("complaint", ["I don't see any message you write on chat input.",
+                                       "Tinges sent high to Asha.", "try again"])
+def test_after_failed_typing_a_complaint_tries_again(flow, monkeypatch, complaint):
+    record, make, say = flow
+    monkeypatch.setattr(hands, "prepare_whatsapp_draft", lambda *a: {"success": False, "error": "Not in front."})
+    brain_ = make()
+    say(brain_, "send hi to Asha on WhatsApp")
+    monkeypatch.setattr(hands, "prepare_whatsapp_draft",
+                        lambda contact, number, text: {"success": True, "draft": text, "app": "WhatsApp"})
+    events = say(brain_, complaint)
+    assert "not typed or sent" in spoken(events) and sending.waiting("w") and record["sent"] == []
+
+
+@pytest.mark.parametrize("said", ["confirm", "Jarvis, confirmed.", "Jarvis confirm it", "conform",
+                                  "yes confirm", "Jarvis, confirm and send", "send it now"])
+def test_ways_of_saying_confirm(said):
+    assert sending.is_yes(said)
+
+
+@pytest.mark.parametrize("said", ["confirm the time", "don't confirm", "yes but change it", "ok", "sure"])
+def test_what_is_not_a_confirmation(said):
+    assert not sending.is_yes(said)

@@ -225,3 +225,52 @@ def test_more_secrets_are_refused(fact):
                                   "Asha's mobile is 9000000001", "I finished the task-list"])
 def test_ordinary_facts_are_allowed(fact):
     assert not memory.is_secret(fact)
+
+
+@pytest.mark.parametrize("said,fact", [
+    ("note that my car is red", "my car is red"),
+    ("keep in mind that I wake up at six", "I wake up at six"),
+    ("remember this: my locker is on floor two", "my locker is on floor two"),
+    ("remember Asha's number is 9876543210", "Asha's number is 9876543210"),
+    ("My name is Ravi.", "My name is Ravi"),
+    ("I live in Pune", "I live in Pune"),
+    ("Asha is my project partner", "Asha is my project partner"),
+])
+def test_ways_of_asking_to_remember(said, fact):
+    assert router.fast_intents(router.clean_request(said), []) == [{"tool": "remember", "args": {"fact": fact}}]
+
+
+@pytest.mark.parametrize("said", ["is Asha my project partner?", "who is my friend", "call me tomorrow",
+                                  "this is my favourite song", "do I live in Pune?",
+                                  "note down that I owe Asha two hundred", "my name is not important",
+                                  "Asha was my friend", "I live in fear of that", "I live in Pune but moving soon"])
+def test_questions_and_passing_remarks_are_not_stored(said):
+    calls = router.fast_intents(router.clean_request(said), []) or []
+    assert all(c["tool"] != "remember" for c in calls)
+
+
+@pytest.mark.parametrize("said", ["remember Asha's number is 9876543210", "note that my car is red",
+                                  "My name is Ravi.", "Asha is my project partner"])
+def test_remembered_phrasings_reach_the_store(store, said):
+    call = router.fast_intents(router.clean_request(said), [])[0]
+    assert store.add(call["args"]["fact"])
+    assert call["args"]["fact"] in [f["fact"] for f in store.all()]
+
+
+def test_someone_elses_detail_is_recalled_from_memory():
+    fact = "Asha's number is 9876543210"
+    assert memory_intents.memory_intent("What is Asha's number?", [fact]) == {
+        "tool": "recall_memory", "args": {"exact": fact}}
+    assert memory_intents.recall([fact], exact=fact)["message"] == fact + "."
+    assert memory_intents.memory_intent("What is Ravi's number?", [fact]) is None
+
+
+def test_a_saved_fact_is_read_back():
+    said = brain.describe_result("remember", {"fact": "My name is Ravi"},
+                                 {"success": True, "result": {"success": True, "message": "Remembered."}})
+    assert said.endswith("Your name is Ravi.")
+
+
+@pytest.mark.parametrize("said", ["please tell me about yourself", "Tell me about yourself."])
+def test_questions_about_jarvis_get_a_fixed_answer(said):
+    assert router.fast_intents(router.clean_request(said), []) == [{"tool": "introduce_self", "args": {}}]
