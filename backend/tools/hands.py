@@ -246,7 +246,8 @@ def target(app: str = "") -> Dict[str, Any]:
     path = app_path(wanted)
     subprocess.run(["/usr/bin/open", path] if path else ["/usr/bin/open", "-a", wanted],
                    capture_output=True, timeout=10, check=False)
-    for _ in range(20):
+    for _ in range(80):             # an app that was not running can take many seconds to show its window
+        _check_still_wanted()
         state = _helper("windows")
         window = next((w for w in state["windows"] if _clean_app(w["app"]).lower() == wanted.lower()), None)
         if window and state["front_pid"] == window["pid"]:
@@ -658,7 +659,7 @@ def _clear_draft(window: Dict[str, Any]) -> None:
 
 
 def _wait_for_chat(window: Dict[str, Any], contact: str, number: str) -> Dict[str, Any]:
-    for _ in range(12):
+    for _ in range(30):             # WhatsApp loads its chats after a cold start
         _check_still_wanted()
         chat = _read_chat(window)
         if chat_is_with(chat, contact, number):

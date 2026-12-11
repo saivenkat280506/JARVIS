@@ -192,7 +192,9 @@ def create_folder(name: str, folder: str = "desktop") -> Dict[str, Any]:
     except OSError:
         return {"success": False, "error": "I could not create that folder."}
     _last_results[:] = [path]
-    return {"success": True, "path": str(path), "message": f"Created the folder {path.name} in your {root.name} folder."}
+    shown = " It is showing in Finder." if reveal_path(path)["success"] else ""
+    return {"success": True, "path": str(path),
+            "message": f"Created the folder {path.name} in your {root.name} folder.{shown}"}
 
 
 def _open(args: List[str], message: str) -> Dict[str, Any]:
