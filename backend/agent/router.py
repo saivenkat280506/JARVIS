@@ -19,6 +19,7 @@ from urllib.parse import quote_plus
 from agent.file_intents import compose_request, file_intent  # noqa: F401 (used by brain)
 from agent.screen_intents import operate_request, screen_intent
 from agent.search_intents import search_intent
+from storage import memory
 
 
 @dataclass
@@ -176,7 +177,9 @@ _LEADING_FILLER = re.compile(
     r"^(?:(?:um+|uh+|er+|hmm+|so|okay|ok|hey|well|actually|either|please|kindly)[\s,]+)+", re.I)
 _POLITE = re.compile(
     r"^(?:(?:can|could|would|will) you (?:please |just )?|(?:i (?:want|need)|i(?: would|'d) like) you to |"
-    r"go ahead and |just )+", re.I)
+    r"go ahead and |just |"
+    r"you (?:can|could|may|should) (?:just |now |please )?(?=(?:send|share|give|introduce|message|text|open|"
+    r"close|search|find|play|create|type|click)\b))+", re.I)
 # Sentences that only set the stage: "Okay, leave that. ..." or "Nice. ..."
 _PREFACE = re.compile(
     r"^(?:(?:okay|ok|alright|all right|fine|good|great|nice|cool|anyway|anyways|now|so|well|no|actually|wait|"
@@ -276,6 +279,8 @@ def _single_intent(text: str, apps: List[str], protocols: List[str]) -> Optional
                     r"(?: for me| to me| please)*|repeat(?: yourself| that| what you said)?(?: please| again)?|"
                     r"(?:say|come) again|pardon(?: me)?|what did you (?:just )?say|speak(?: it)? out(?: loud)?(?: for me)?", t):
         return _call("repeat_last")
+    if re.fullmatch(r"(?:please )?tell me about yourself(?: please)?", t):
+        return _call("introduce_self")
     if re.fullmatch(r"(?:tell(?: me)?(?: a| an| another| one more| some)? jokes?|(?:a|another|one more) joke|"
                     r"(?:tell me )?something funny|make me laugh|joke)(?: please)?", t):
         return _call("tell_joke")
@@ -342,9 +347,18 @@ def _single_intent(text: str, apps: List[str], protocols: List[str]) -> Optional
             what = original.group(0) if original else m.group("what")
             return _call("create_reminder", text=what[0].upper() + what[1:],
                          due_time=f"in {number} {m.group('when').split()[2]}")
-    m = re.fullmatch(r"remember (?:that )?((?:i |i'm |my |[a-z][\w'-]*(?: [a-z][\w'-]*)? is my ).{3,180})", t)
+    m = re.fullmatch(r"(?:remember|note|keep in mind|don'?t forget)(?: this)?(?: that|\s*:)? "
+                     r"((?:i |i'm |my |[a-z][\w'-]*(?: [a-z][\w'-]*)? is my |"
+                     r"[a-z][\w]*(?: [a-z][\w]*)?'s ).{3,180})", t)
     if m:
         return _call("remember", fact=text.strip().rstrip(".!?")[-len(m.group(1)):])
+    # Plain statements about who you are, or who someone is to you, are worth keeping unasked.
+    stated = text.strip().rstrip(".!")
+    hedged = re.search(r"\b(?:not|never|but|if|maybe|right|was|fear|hope)\b", stated, re.I)
+    if not stated.endswith("?") and not hedged and (re.fullmatch(r"(?:my name is|i live in|i moved to|i work (?:at|for)) (?!not\b)[^,?]{2,60}",
+                                                  stated, re.I)
+                                     or (len(stated.split()) <= 8 and memory.person(stated))):
+        return _call("remember", fact=stated)
     m = re.fullmatch(r"(open(?: up)?|launch|start(?: up)?|switch (?:over )?to|fire up|bring up|pull up|go to|"
                      r"take me to|quit|close|exit|shut down|shut) (.+)", t)
     if m:
@@ -385,6 +399,12 @@ def message_intent(text: str) -> Optional[Call]:
     t = " ".join(text.split()).rstrip(" ?")
     if re.search(r"\b(?:e-?mail|mail)\b", t, re.I):
         return None
+    # "Open WhatsApp, search Asha and send hello" and "open Asha's chat and type hi" mean "send hello to Asha".
+    t = re.sub(r"\b(?:search(?: for)?|find) (?P<who>[\w'-]+(?: [\w'-]+)??),? (?:and |then )+(?:send|type) (?P<what>.+)$",
+               r"send \g<what> to \g<who>", t, flags=re.I) if re.search(r"\bwhats ?app\b", t, re.I) else t
+    t = re.sub(r"\bopen (?P<who>[\w-]+(?: [\w-]+)??)(?:'s)? chat(?P<app> (?:on|in) whats ?app)?,? (?:and |then )+"
+               r"(?:send|type) (?P<what>.+)$", r"send \g<what> to \g<who> on WhatsApp", t, flags=re.I)
+    t = re.sub(r"\bsend (?:a |an )?(hi|hello|hey) (?:message|msg|text) to\b", r"send \1 to", t, flags=re.I)
     named = bool(re.search(r"\bwhats ?app\b", t, re.I))
     if named:
         # Anything before "WhatsApp" is usually a false start ("change this, open WhatsApp...").
@@ -401,7 +421,8 @@ def message_intent(text: str) -> Optional[Call]:
     verb = r"(?:send (?:a |an )?(?:whats ?app )?(?:message|msg|text) to|message|text)"
     patterns = [rf"^{verb} {name}\s*,?\s*{_SAYING}\s*(?P<body>.+)$",
                 # A bare greeting is unambiguous even without naming the app.
-                rf"^send {name} (?P<body>hi|hello|hey|high|good (?:morning|evening|night))[.!]?$"]
+                rf"^send {name} (?P<body>hi|hello|hey|high|good (?:morning|evening|night))[.!]?$",
+                rf"^send (?P<body>hi|hello|hey|good (?:morning|evening|night)) to {name}[.!]?$"]
     if named:
         patterns += [
             rf"^send {name}\s*,?\s*{_SAYING}\s*(?P<body>.+)$",
@@ -450,6 +471,50 @@ def send_intent(text: str) -> Optional[Call]:
     if found and found.group("name").split()[0].lower() not in _NOT_NAMES - {"my"} and found.group("rest").strip():
         return _call("whatsapp_write", contact=_capitalised(found.group("name")),
                      brief=f"{found.group('how').lower()}{found.group('rest')}".strip())
+    return None
+
+
+_THEM = r"(?:him|her|them)"
+# "Then him on WhatsApp", "send it to her": the request made before, aimed by pronoun.
+_AGAIN_TO_THEM = re.compile(rf"(?:(?:then|and|now|so)[\s,]+)*(?:send(?: it| that| the same)?(?: to)? )?"
+                            rf"(?:to )?{_THEM}(?: (?:on|in|via) whats ?app)?", re.I)
+# "I already told you": the request was understood by the user to have been made.
+_ALREADY_SAID = re.compile(r"(?:(?:but|no|jarvis)[\s,]+)*i (?:have )?(?:already|just) (?:said|told|mentioned)"
+                           r"(?: you| it| that| this| to you)*(?: earlier| before)?", re.I)
+
+
+_MISSED = re.compile(r"\b(?:try (?:it |that )?again|retry|do (?:it|that) again|(?:don'?t|do not|can'?t|cannot) see|"
+                     r"(?:not|nothing) (?:there|sent|typed|written)|(?:didn'?t|did not|haven'?t) (?:send|sent|type|write))\b", re.I)
+
+
+def missed_message(text: str, failed: Call) -> bool:
+    """Whether this is about a message that just failed to be typed: a retry or a complaint."""
+    first = str(failed["args"].get("contact", "")).split()[:1]
+    named = bool(first) and re.search(rf"\b{re.escape(first[0])}\b", text, re.I)
+    return bool(_MISSED.search(text) or (named and re.search(r"\bsen[dt]\b", text, re.I)))
+
+
+def message_follow_up(text: str, said_before: List[str]) -> Optional[Call]:
+    """A message request completed from what the user said a moment ago.
+
+    Only fills in who or what; the message is still typed, read back and
+    approved as usual.
+    """
+    t = " ".join(text.split()).strip(" .!?")
+    pronoun = re.search(rf"\b{_THEM}\b", t, re.I)
+    again = bool(_ALREADY_SAID.fullmatch(t) or (_AGAIN_TO_THEM.fullmatch(t) and pronoun))
+    if not (again or pronoun):
+        return None
+    for earlier in reversed(said_before[-6:]):
+        cleaned = clean_request(earlier)
+        call = send_intent(cleaned) or message_intent(cleaned)
+        if not call:
+            continue
+        if again:
+            return call
+        # "Send your introduction to him": a new request about the same person.
+        named = re.sub(rf"\b{_THEM}\b", call["args"]["contact"], t, count=1, flags=re.I)
+        return send_intent(named) or message_intent(named)
     return None
 
 

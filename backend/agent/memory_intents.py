@@ -39,6 +39,11 @@ def memory_intent(text: str, facts: List[str]) -> Optional[Call]:
         if _mine(thing, facts):
             return _call("recall_memory", mine=thing)
         return None
+    found = re.fullmatch(r"(?:what|tell me what)(?:'s| is) (?P<whose>[a-z][\w-]*(?: [a-z][\w-]*)?'s [a-z ]{2,30})", lower)
+    if found:
+        for fact in reversed(facts):
+            if fact.lower().startswith(found.group("whose") + " is "):
+                return _call("recall_memory", exact=fact)
     found = re.fullmatch(r"(?:please )?forget (?:that |about |the fact that )?(?P<what>.{3,80})", lower)
     if found and found.group("what") not in ("it", "that", "about it", "about that", "this", "everything"):
         if memory.matching(facts, found.group("what")) or _mine(re.sub(r"^my ", "", found.group("what")), facts):
@@ -62,8 +67,11 @@ def _mine(thing: str, facts: List[str]) -> Optional[str]:
     return None
 
 
-def recall(facts: List[str], about: str = "", person: str = "", relation: str = "", mine: str = "") -> Dict[str, Any]:
+def recall(facts: List[str], about: str = "", person: str = "", relation: str = "", mine: str = "",
+           exact: str = "") -> Dict[str, Any]:
     """A spoken answer from memory."""
+    if exact:
+        return {"success": True, "message": memory.spoken(exact)}
     if about:
         if not facts:
             return {"success": True, "message": "I have nothing about you in memory yet."}

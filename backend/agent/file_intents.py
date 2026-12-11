@@ -205,10 +205,45 @@ def _follow_up(t: str, after_listing: bool) -> Optional[Call]:
     return None
 
 
+HELLO_NOTE = ("iam jarvis, a virtual artificial intelligence system designed to perform variety of tasks and "
+              "searching, computer use and send whatsapp message on your behalf, have a good day")
+
+_OPEN_FIRST = re.compile(r"^open (?:up )?(?:the )?(?:notes|finder)(?: app)?,? (?:and |then )+", re.I)
+_SHOW_AFTER = re.compile(r",? (?:and |then )+(?:show|open|display)(?: me)?(?: it| that| the (?:note|folder))?"
+                         r"(?: in finder| on (?:the )?screen)?$", re.I)
+_NOTE = re.compile(r"^(?:create|make|write|add|take|open)(?: me)?(?: a| an| one| the)?(?: new)? "
+                   r"(?P<hello>hello(?: viewers?)? )?note\b(?! down)(?P<rest>.*)$", re.I)
+
+
+def _note(original: str) -> Optional[Call]:
+    """A new Apple note. "Hello note" has fixed words; text to be composed is left to the model."""
+    found = _NOTE.match(original)
+    if not found:
+        return None
+    rest = found.group("rest").strip(" ,:")
+    rest = re.sub(r"^(?:in|on) (?:the )?notes(?: app)?\b[ ,:]*", "", rest, flags=re.I)
+    if found.group("hello") and not rest:
+        return _call("create_note", text=HELLO_NOTE)
+    if re.fullmatch(r"(?:called |named |titled |saying |that says )?hello(?: viewers?| note)?", rest, re.I):
+        return _call("create_note", text=HELLO_NOTE)
+    if not rest:
+        return _call("create_note", text="New note")
+    said = re.match(r"^(?:saying|that says|which says|with(?: the)?(?: text| words)?|called|named|titled|to|that) (.+)$",
+                    rest, re.I)
+    if not said or re.match(r"(?:a|an|some) ", said.group(1), re.I):
+        return None
+    return _call("create_note", text=said.group(1).strip(" \"'“”"))
+
+
 def file_intent(text: str, after_listing: bool = False,
                 match_app: Optional[Callable[[str], Optional[str]]] = None) -> Optional[Call]:
     """The file action a request clearly asks for, or None."""
     original = " ".join(text.split()).rstrip(".!? ")
+    original = _OPEN_FIRST.sub("", original)
+    if _NOTE.match(_SHOW_AFTER.sub("", original)):  # only a note request; "find X and open it" must keep its tail
+        original = _SHOW_AFTER.sub("", original)
+    if note := _note(original):
+        return note
     t = original.lower()
     if follow := _follow_up(t, after_listing):
         return follow

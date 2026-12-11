@@ -22,7 +22,11 @@ _held: Dict[str, Dict[str, Any]] = {}
 
 _NAME = re.compile(r"^\W*(?:(?:hey|ok|okay)[\s,]+)?j\.?a\.?r\.?v\.?i\.?s\b[\s,.!:]*", re.I)
 # The same short list as PLAIN_SEND in frontend/vad.js. "OK" or "sure" is not permission to send.
-_YES = re.compile(r"(?:yes(?:,? send it)?|send (?:it|that|the message)|go ahead|confirm)[\s.!]*", re.I)
+# By voice the frontend passes only the short plain forms; the rest need his name or typing.
+# "Conform" is how "confirm" is often heard.
+_CONFIRM = r"con(?:fi|fo)rm(?:ed|s)?(?:(?:,? and)? send(?: it| that| the message)?| it| that| the message)?"
+_YES = re.compile(rf"(?:(?:yes|yeah|yep)[,.]? )?(?:{_CONFIRM}|send (?:it|that|the message)(?: now)?|go ahead(?: and send(?: it)?)?)"
+                  r"(?:,? please)?[\s.!]*|yes[\s.!]*", re.I)
 _NO = re.compile(r"(?:no|nope|cancel(?: it| that| the message)?|don'?t(?: send(?: it)?)?|do not send(?: it)?|stop|"
                  r"never ?mind)(?:[\s,]+(?:please|thanks))?[\s.!]*", re.I)
 

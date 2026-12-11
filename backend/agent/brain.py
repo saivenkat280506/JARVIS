@@ -38,6 +38,7 @@ _awaiting_city: Dict[str, bool] = {}
 # The place last asked about, so "and tomorrow?" keeps meaning the same city.
 _last_city: Dict[str, str] = {}
 _last_route: Dict[str, str] = {}
+_failed_messages: Dict[str, tuple] = {}      # conversation -> (the message request, when it failed)
 # How many stored turns belong to the topic now being discussed.
 _topic_turns: Dict[str, int] = {}
 # The prompt and partial answer of a reply that was cut off while being written.
@@ -97,6 +98,10 @@ _LOCAL_TOOLS: Dict[str, Callable[..., Dict[str, Any]]] = {
     "ui_scroll": hands.scroll,
     "ui_look": hands.describe,
 }
+
+
+_ABOUT_ME = ("I am JARVIS, your assistant on this Mac. I can open apps and files, search the web, "
+             "use the screen, set reminders, remember things for you, and send WhatsApp messages you approve.")
 
 
 def _tell_joke() -> str:
@@ -266,8 +271,9 @@ def describe_result(tool: str, args: Dict[str, Any], result: Dict[str, Any]) -> 
     if tool == "create_reminder":
         return f"I will remind you to {args['text'][0].lower() + args['text'][1:]} {args['due_time']}."
     fixed = {
-        "remember": (str(payload["message"]) if isinstance(payload, dict) and payload.get("replaced")
-                     else f"Noted, {title}."),
+        # Read back, so a fact saved unasked (or misheard) never goes in silently.
+        "remember": ((str(payload["message"]) if isinstance(payload, dict) and payload.get("replaced")
+                      else f"Noted, {title}.") + f" {remembered.spoken(args.get('fact', ''))}"),
         "open_application": str(payload.get("message", "")).replace("Opened", "Opening") if isinstance(payload, dict) else "Opening it.",
         "play_music": "Playing your music.",
         "pause_music": "Music paused.",
@@ -347,6 +353,8 @@ class Brain:
     async def respond(self, text: str, conv: str, heard: Optional[str] = None) -> AsyncIterator[Event]:
         # A message waiting to be sent is used by this reply or not at all.
         held = sending.take(conv)
+        if held and not sending.is_yes(text) and not sending.is_no(text):
+            logger.warning("A waiting message was dropped unsent by the reply %r", text[:60])
         if held and sending.is_yes(text):
             async for event in self._send_held(held, conv, text):
                 yield event
@@ -397,6 +405,22 @@ class Brain:
         if (session := live.current(conv)) and (steps := live.parse(request, session)):
             self.context = []
             async for event in self._live(steps, conv, text, session):
+                yield event
+            return
+
+        # Left to the model, "I don't see the message" gets a made-up answer.
+        failed = _failed_messages.pop(conv, None)
+        if failed and time.monotonic() - failed[1] < 180 and router.missed_message(request, failed[0]) \
+                and not router.message_intent(request) and not router.send_intent(request):
+            yield _say("That message was not typed or sent. Trying again.")
+            async for event in self._message(failed[0], conv, text):
+                yield event
+            return
+
+        said_before = [m["content"] for m in self._history(conv) if m["role"] == "user"]
+        if message := router.message_follow_up(request, said_before):
+            self.context = []
+            async for event in self._message(message, conv, text):
                 yield event
             return
 
@@ -524,6 +548,11 @@ class Brain:
         if tools == {"repeat_last"}:
             last = next((m["content"] for m in reversed(self._history(conv)) if m["role"] == "assistant"), "")
             yield _say(last or f"I have not said anything yet, {settings.user_title}.")
+            return
+        if tools == {"introduce_self"}:
+            # Fixed words: asked about itself, the small model recites its instructions.
+            self._remember_turn(conv, said, _ABOUT_ME)
+            yield _say(_ABOUT_ME)
             return
         if tools == {"tell_joke"}:
             joke = _tell_joke()
@@ -685,6 +714,7 @@ class Brain:
             yield {"type": "tool", "tool": "whatsapp_draft", "args": {"contact": name}, "ok": ok}
             on_screen = False
             if not ok:
+                _failed_messages[conv] = (call, time.monotonic())
                 reply = result.get("error") or "I could not type the message. Nothing was sent."
                 yield _close_screen("stopped", reply, ticket=ticket)
                 self._remember_turn(conv, said, reply)
