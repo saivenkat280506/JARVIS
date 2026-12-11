@@ -17,6 +17,13 @@ the running app on one Mac with Google Chrome, using typed commands.
 | WhatsApp chat check (`hands.chat_is_with`) | If the deep link fails to switch chats and another chat has exactly the same name, the check passes. If WhatsApp shows a name differently from the saved contact, or its layout puts the message box in the left 42% of the window, nothing is sent | The header must equal the full name, or be a phone number with the same last ten digits; the layout is not known for certain |
 | WhatsApp send from a typed "yes" | Typing the approval brings WhatsApp back to the front before the checks | Otherwise a typed approval could never pass the "WhatsApp is in front" check |
 
+## Memory saved without being asked
+
+"My name is ...", "I live in ...", "I work at ..." and "Kartik is my friend" are
+saved without "remember". With **OPEN MIC**, someone else or a video can say them,
+and a new name or home replaces the old one. JARVIS reads every saved fact back;
+"forget ..." removes it. Hedged or negative sentences are skipped by a word list.
+
 ## The local API has no password
 
 The backend on `127.0.0.1:8765` checks the host name and the browser origin, but

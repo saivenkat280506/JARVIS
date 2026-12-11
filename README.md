@@ -206,7 +206,9 @@ details, so check the source links for anything that matters.
   recognition with your own voice, run `.venv/bin/python scripts/voice_check.py`
   (recordings stay in the data directory).
 - "Remember that ..." / "What do you know about me?" / "What's my exam?" /
-  "Who is Kartik to me?" / "Forget my home city" uses long-term memory. A newer fact
+  "Who is Kartik to me?" / "Forget my home city" uses long-term memory. "Note that ..." and "keep in mind that ..." work too, and plain
+  statements such as "My name is ...", "I live in ..." or "Kartik is my friend" are
+  saved without asking. A newer fact
   on the same subject ("I moved to Pune") replaces the older one, each reply is given
   only the facts it touches plus who you are, and passwords, one-time codes, card and
   ID numbers are never stored. Forgetting deletes only when exactly one fact matches.
